@@ -1,5 +1,10 @@
 # speed roll
 
+> [!IMPORTANT]
+> **首次运行前请注意：当前 Windows 便携版未使用代码签名证书。** 打开时，Microsoft Defender SmartScreen 可能提示“Windows 已保护你的电脑”或显示“未知发布者”。这条提示本身不是病毒检测结果，也不是文件安全的证明。
+>
+> 请从[本项目的 GitHub Releases](https://github.com/dogjayaa/speed-roll/releases) 下载，并按下方的[文件校验步骤](#文件校验)核对 SHA-256。**如果哈希不一致，或 Defender 明确报告检测到威胁，请不要运行，也不要关闭系统防护。**
+
 ### 罗技master和anywhere系列鼠标的电磁滚轮拥有无与伦比的办公体验.
 ### 无奈经过多代升级,罗技依旧将该鼠标的回报率设定在125hz,在高刷屏幕大量普及的现状,125hz回报率会让某部分敏感的人群感到不适.
 ### 为此,该程序尽量模拟了电磁滚轮的特性,为高性能鼠标(1000hz回报率)提供类似的办公体验和效率.
@@ -17,19 +22,18 @@ speed roll 是一个纯原生 C++17 / Win32 API 编写的轻量级 Windows 鼠�
 - 托盘图标双击：打开参数设置。
 - 托盘图标右键：打开动态菜单。
 
-## SmartScreen 提示
+## 文件校验
 
-```程序没有代码签名证书，因此从网络下载的 `speed roll.exe` 首次运行时会弹出“Windows 已保护你的电脑：Microsoft Defender SmartScreen 阻止了无法识别的应用启动”。这是 SmartScreen 对“无数字签名、暂无下载信誉”的新文件的默认提示，并不代表它检测到了病毒。```
+1. 在下载的 EXE 所在文件夹打开 PowerShell。以 v1.0.5 为例：
 
-- 仍然运行：点击“更多信息”，再点“仍要运行”。
-- 解除单个文件的下载锁定（浏览器下载或从压缩包直接解压时常见）：
+   ```powershell
+   Get-FileHash -Algorithm SHA256 -LiteralPath '.\speed-roll-1.0.5-win64.exe'
+   ```
 
-  ```powershell
-  Unblock-File '.\speed roll.exe'
-  ```
+2. 将输出的 `Hash` 与**同一版本**发布说明中的 `EXE SHA-256` 逐位对比，大小写不影响结果。如果下载的是 ZIP，先解压，把命令中的文件名换成 `speed roll.exe`；不要拿 ZIP 的哈希和 EXE 的哈希比较。
+3. 只有在来源可信、哈希一致，且看到的只是 SmartScreen“无法识别的应用”提示时，才考虑选择“更多信息”→“仍要运行”。如果单位设备不提供该选项，请联系管理员。
 
-- 直接在本机构建、复制得到的 exe 没有“来自 Internet”的标记，通常不会触发该提示；双击压缩包内的 exe 会被解压到临时目录并带上该标记，所以更容易触发。
-- 要彻底消除提示只能做代码签名：EV 证书可立即建立 SmartScreen 信誉，OV 证书需要累积下载量，Microsoft Azure Trusted Signing 成本更低但需要企业资质。构建脚本本身不做签名。
+代码签名用于验证发布者身份，但即使用了 OV 或 EV 证书，也不能保证新版本首次运行时没有信誉提示。详见[微软的 SmartScreen 信誉说明](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)。
 
 ## 界面
 
