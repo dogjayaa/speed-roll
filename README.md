@@ -117,7 +117,8 @@ g++ -std=c++17 -Os -s -mwindows -municode -static -static-libgcc -static-libstdc
 
 ## 实现要点
 
-- 低层鼠标钩子只处理 `WM_MOUSEWHEEL` / `WM_XBUTTONDOWN` / `WM_XBUTTONUP`，其余消息在入口立即 `CallNextHookEx` 放行；滚动路径只读 `SetWinEventHook` 缓存的前台窗口进程名，不再调用 `WindowFromPoint` / `GetWindowThreadProcessId`，黑名单按前台进程判定，`Ctrl`/`Alt` 用 `GetKeyState` 读取；普通 1x 滚动、禁用状态和防缩放一律原生放行，只有聚合后 `>= 2` 格才拦截并注入 `dir * 120 * clicks`，避免打断 Windows 11 的平滑滚轮管线。
+- 低层鼠标钩子只处理 `WM_MOUSEWHEEL` / `WM_XBUTTONDOWN` / `WM_XBUTTONUP`，其余消息在入口立即 `CallNextHookEx` 放行；滚动路径只读 `SetWinEventHook` 缓存的前台窗口进程名，不再调用 `WindowFromPoint` / `GetWindowThreadProcessId`，黑名单按前台进程判定，`Ctrl`/`Alt` 用 `GetKeyState` 读取；普通 1x 滚动、禁用状态和防缩放一律原生放行，只有聚合后 `>= 2` 格才拦截并注入，避免打断 Windows 11 的平滑滚轮管线。
+- 加速量以“逐格、带节奏”的方式注入：Windows 的输入队列会把在目标线程取走之前连续到达的滚轮输入合并成一条 `WM_MOUSEWHEEL`（delta 相加），所以把 5 格打包成一条 600 的消息时，微信这类“每条滚轮消息只算一格”的自绘列表只会滚一格。现在按 5 ms 间隔逐格 `SendInput`（单格 delta 恒为 120，上限约 200 格/秒），目标线程能把每一格当成独立消息处理；待注入格数上限 64，持续狂滚也不会堆积延迟。方向或坐标轴中途翻转时会先把旧格立即补发。
 - 进程名走 `PID -> 名称` 缓存（上限 512 条，超限清空），前台进程由 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 事件更新；进程以 `HIGH_PRIORITY_CLASS` 运行，通过 `SetProcessInformation(ProcessPowerThrottling)` 关闭 Win11 的 EcoQoS 执行节流，钩子线程为 `THREAD_PRIORITY_HIGHEST`。
 - 应用图标由 `speed-roll.rc` 以资源 ID `IDI_APP_ICON`（101）嵌入，启动时用 `LoadImageW` 按 `SM_CXICON` / `SM_CXSMICON` 取对应尺寸；托盘使用小图标，窗口类同时设置 `hIcon` 和 `hIconSm`。资源缺失时才回退到 `CreateAppIcon()` 运行时绘制的 64 px 图标。
 - `WH_MOUSE_LL` 全局钩子；垂直滚轮、水平滚轮和侧键补发全部通过 `SendInput(INPUT_MOUSE)` 注入（不再使用 `mouse_event`），所有模拟输入在 `dwExtraInfo` 中携带 `0x57414343`，钩子检测到后直接放行，避免自触发死循环。

@@ -712,12 +712,24 @@ void SendMouseInput(DWORD flags, DWORD mouseData) {
     SendInput(1, &input, sizeof(input));
 }
 
-void SendWheelDelta(int delta) {
-    SendMouseInput(MOUSEEVENTF_WHEEL, static_cast<DWORD>(delta));
-}
+// The Windows input queue merges wheel inputs that arrive before the target
+// retrieves them: notches injected back-to-back collapse into a single
+// WM_MOUSEWHEEL that carries only the summed delta. Apps that treat each wheel
+// message as exactly one notch - the WeChat chat list is one - therefore see an
+// accelerated scroll as a single notch, which is why the old aggregated
+// injection never accelerated there. Emitting one notch at a time on a short
+// cadence lets the target pump every notch as its own message; 5 ms still
+// allows 200 notches/s, far above what any real wheel produces.
+constexpr DWORD kNotchSpacingMs = 5;
+constexpr int kMaxPendingNotches = 64;
 
-void SendHorizontalWheelDelta(int delta) {
-    SendMouseInput(MOUSEEVENTF_HWHEEL, static_cast<DWORD>(delta));
+void SendWheelNotch(int direction, bool horizontal) {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+    input.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(direction * kWheelDelta));
+    input.mi.dwExtraInfo = kInjectedTag;
+    SendInput(1, &input, sizeof(input));
 }
 
 void EnsureWindowForeground(HWND target) {
@@ -784,10 +796,25 @@ void ReplayXButton(WORD button) {
     SendMouseInput(MOUSEEVENTF_XUP, button);
 }
 
+void FlushPendingNotches(int& pendingNotches, bool horizontal) {
+    const int direction = pendingNotches > 0 ? 1 : -1;
+    while (pendingNotches != 0) {
+        SendWheelNotch(direction, horizontal);
+        pendingNotches -= direction;
+    }
+}
+
 DWORD WINAPI InjectionThreadProc(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    // Queued wheel notches are emitted one at a time on a fixed cadence so the
+    // target pumps each as its own WM_MOUSEWHEEL (see kNotchSpacingMs). Pending
+    // work is capped so a sustained spin can never build an unbounded backlog.
+    int pendingNotches = 0;  // signed: positive = up / right, negative = down / left
+    bool pendingHorizontal = false;
+    DWORD nextNotchTick = 0;
+
     for (;;) {
-        WaitForSingleObject(g_injectEvent, INFINITE);
         for (;;) {
             const size_t tail = g_injectTail.load(std::memory_order_relaxed);
             if (tail == g_injectHead.load(std::memory_order_acquire)) {
@@ -797,17 +824,52 @@ DWORD WINAPI InjectionThreadProc(void*) {
             g_injectTail.store((tail + 1) % kInjectQueueSize, std::memory_order_release);
             switch (entry.action) {
                 case INJECT_WHEEL:
-                    SendWheelDelta(static_cast<int>(entry.data));
+                case INJECT_HWHEEL: {
+                    const bool horizontal = entry.action == INJECT_HWHEEL;
+                    const int notches = static_cast<int>(entry.data);
+                    if (notches == 0) {
+                        break;
+                    }
+                    const bool sameStream =
+                        pendingNotches != 0 && pendingHorizontal == horizontal &&
+                        (pendingNotches > 0) == (notches > 0);
+                    if (pendingNotches != 0 && !sameStream) {
+                        // A direction or axis flip is rare and immediately
+                        // visible; deliver the old notches without further delay.
+                        FlushPendingNotches(pendingNotches, pendingHorizontal);
+                    }
+                    pendingHorizontal = horizontal;
+                    pendingNotches += notches;
+                    if (pendingNotches > kMaxPendingNotches) {
+                        pendingNotches = kMaxPendingNotches;
+                    } else if (pendingNotches < -kMaxPendingNotches) {
+                        pendingNotches = -kMaxPendingNotches;
+                    }
                     break;
-                case INJECT_HWHEEL:
-                    SendHorizontalWheelDelta(static_cast<int>(entry.data));
-                    break;
+                }
                 case INJECT_XBUTTON1:
                     ReplayXButton(XBUTTON1);
                     break;
                 case INJECT_XBUTTON2:
                     ReplayXButton(XBUTTON2);
                     break;
+            }
+        }
+
+        DWORD timeout = INFINITE;
+        if (pendingNotches != 0) {
+            const DWORD now = GetTickCount();
+            const LONG remaining = static_cast<LONG>(nextNotchTick - now);
+            timeout = remaining > 0 ? static_cast<DWORD>(remaining) : 0;
+        }
+        WaitForSingleObject(g_injectEvent, timeout);
+
+        if (pendingNotches != 0) {
+            const DWORD now = GetTickCount();
+            if (static_cast<LONG>(now - nextNotchTick) >= 0) {
+                SendWheelNotch(pendingNotches > 0 ? 1 : -1, pendingHorizontal);
+                pendingNotches += pendingNotches > 0 ? -1 : 1;
+                nextNotchTick = now + kNotchSpacingMs;
             }
         }
     }
@@ -884,13 +946,12 @@ bool HandleWheel(const MSLLHOOKSTRUCT& info) {
     // Back button held alone: wheel becomes horizontal scrolling.
     if (g_x1Down && !g_x2Down) {
         g_x1UsedAsModifier = true;
-        int horizontalDelta = static_cast<int>(
-            std::lround(-static_cast<double>(direction) * kWheelDelta *
-                        g_config.horizontalMultiplier));
-        if (horizontalDelta == 0) {
-            horizontalDelta = -direction * kWheelDelta;
+        int horizontalNotches = static_cast<int>(
+            std::lround(-static_cast<double>(direction) * g_config.horizontalMultiplier));
+        if (horizontalNotches == 0) {
+            horizontalNotches = -direction;
         }
-        QueueInjection(INJECT_HWHEEL, horizontalDelta);
+        QueueInjection(INJECT_HWHEEL, horizontalNotches);
         ResetWheelAcceleration();
         return true;
     }
@@ -955,8 +1016,9 @@ bool HandleWheel(const MSLLHOOKSTRUCT& info) {
         if (clicks > 1000) {
             clicks = 1000;
         }
-        QueueInjection(INJECT_WHEEL, direction * kWheelDelta * clicks);
-        return true;  // swallow the native notch, the aggregated event replaces it
+        QueueInjection(INJECT_WHEEL, direction * clicks);
+        // Swallow the native notch, the injected notches replace it.
+        return true;
     }
 
     // A single notch needs no rewrite: hand the original hardware event back so
@@ -2651,11 +2713,12 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         case kInjectMessage:
             switch (static_cast<InjectAction>(wParam)) {
                 case INJECT_WHEEL:
-                    SendWheelDelta(static_cast<int>(lParam));
+                case INJECT_HWHEEL: {
+                    // Fallback used only before the injection thread exists.
+                    int pending = static_cast<int>(lParam);
+                    FlushPendingNotches(pending, wParam == INJECT_HWHEEL);
                     break;
-                case INJECT_HWHEEL:
-                    SendHorizontalWheelDelta(static_cast<int>(lParam));
-                    break;
+                }
                 case INJECT_XBUTTON1:
                     ReplayXButton(XBUTTON1);
                     break;
