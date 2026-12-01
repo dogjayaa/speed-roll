@@ -28,7 +28,7 @@ void panel(HDC dc, RECT r, int radius, COLORREF fill, COLORREF edge) {
 }
 void text(HDC dc,RECT r,const std::wstring& s,HFONT font,COLORREF color,UINT align=DT_LEFT) {
     auto old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,color);
-    DrawTextW(dc,s.c_str(),-1,&r,align|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+    DrawTextW(dc,tr(s.c_str()),-1,&r,align|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
     SelectObject(dc,old);
 }
 void line(HDC dc,int x1,int y1,int x2,int y2,COLORREF color,int width=1) {
@@ -86,8 +86,9 @@ void drawGraph(HDC dc) {
 }
 
 HWND control(const wchar_t* cls,const wchar_t* label,int id,int x,int y,int w,int h,DWORD style) {
-    HWND c=CreateWindowExW(0,cls,label,WS_CHILD|style,Scale(x),Scale(y),Scale(w),Scale(h),
+    HWND c=CreateWindowExW(0,cls,tr(label),WS_CHILD|style,Scale(x),Scale(y),Scale(w),Scale(h),
          g_settingsWindow,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),g_instance,nullptr);
+    if(c && *label && id!=IDC_LANGUAGE) g_captions.push_back({c,label,false});
     SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(g_uiFont),FALSE); return c;
 }
 HWND button(const wchar_t* name,int id,int x,int y,int w,int h) {
@@ -114,6 +115,31 @@ void SelectSettingsPage(int page) {
 
 bool SettingsButton(int id) {
     using namespace studio;
+    if(id==IDC_LANGUAGE) {
+        ui::english=!ui::english;
+        PopSettingsTooltip();
+        for(const auto& b:g_captions) {
+            if(!b.tooltip) SetWindowTextW(b.window,tr(b.zh));
+            else {
+                TOOLINFOW tool{}; tool.cbSize=TTTOOLINFOW_V2_SIZE; tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;
+                tool.hwnd=g_settingsWindow; tool.uId=reinterpret_cast<UINT_PTR>(b.window);
+                tool.lpszText=const_cast<LPWSTR>(tr(b.zh));
+                SendMessageW(g_tooltipWindow,TTM_UPDATETIPTEXTW,0,reinterpret_cast<LPARAM>(&tool));
+            }
+        }
+        SetWindowTextW(g_settingsWindow,tr(L"speed roll 设置"));
+        SetControlText(g_settingsWindow,IDC_LANGUAGE,ui::english?L"简体中文":L"English");
+        UpdateTrayTooltip();
+        RedrawWindow(g_settingsWindow,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        if(!WritePrivateProfileStringW(kIniSection,L"Language",ui::english?L"en":L"zh-CN",g_configPath.c_str()))
+            ShowToast(tr(L"无法保存语言偏好"));
+        return true;
+    }
+    if(id==IDC_CHK_AUTOSTART && g_packaged) {
+        if(reinterpret_cast<INT_PTR>(ShellExecuteW(g_settingsWindow,L"open",L"ms-settings:startupapps",nullptr,nullptr,SW_SHOWNORMAL))<=32)
+            ShowToast(tr(L"无法打开 Windows 启动设置"));
+        return true;
+    }
     if(id==IDC_PAGE_TUNE||id==IDC_PAGE_GENERAL) {SelectSettingsPage(id==IDC_PAGE_GENERAL); return true;}
     if(id==IDC_MODE) {ToggleHyperMode(); InvalidateRect(GetDlgItem(g_settingsWindow,id),nullptr,TRUE); return true;}
     if(id>=IDC_PROFILE_SOFT && id<=IDC_PROFILE_FAST) {
@@ -176,7 +202,7 @@ void PaintSettingsBackground(HDC dc,const RECT& client) {
         for(int i=0;i<5;++i) {
             const int y=178+i*51;
             line(dc,32,y-6,398,y-6,rule);
-            text(dc,box(136,y,60,35),fields[i].unit,g_subtitleFont,muted);
+            text(dc,box(155,y,64,35),fields[i].unit,g_subtitleFont,muted);
             panel(dc,box(225,y+1,172,33),4,paper,
                   g_focusedEditId==fields[i].id?teal:rule);
         }
@@ -210,13 +236,14 @@ void CreateSettingsWindow() {
     AdjustWindowRectEx(&r,style,FALSE,WS_EX_APPWINDOW);
     SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
     const int w=r.right-r.left,h=r.bottom-r.top;
-    g_settingsWindow=CreateWindowExW(WS_EX_APPWINDOW,kSettingsClass,L"speed roll 设置",style,
+    g_settingsWindow=CreateWindowExW(WS_EX_APPWINDOW,kSettingsClass,tr(L"speed roll 设置"),style,
         work.left+(work.right-work.left-w)/2,work.top+(work.bottom-work.top-h)/2,w,h,
         nullptr,nullptr,g_instance,nullptr);
     if(!g_settingsWindow) return;
     CreateSettingsTooltip(g_settingsWindow);
     button(L"滚动调校",IDC_PAGE_TUNE,231,14,92,33);
     button(L"通用设置",IDC_PAGE_GENERAL,329,14,92,33);
+    button(ui::english?L"简体中文":L"English",IDC_LANGUAGE,552,14,105,33);
     auto mode=button(L"切换滚动模式",IDC_MODE,674,14,110,33);
     EnableWindow(mode,!g_config.globalDisabled);
     AddTooltip(g_settingsWindow,mode,L"立即切换普通 / 极速模式");
@@ -232,7 +259,8 @@ void CreateSettingsWindow() {
         AddTooltip(g_settingsWindow,minus,L"减小数值"); AddTooltip(g_settingsWindow,plus,L"增大数值");
     }
     control(L"BUTTON",L"Ctrl / Alt 滚动时保持原速",IDC_CHK_ZOOM,32,209,360,42,WS_TABSTOP|BS_AUTOCHECKBOX);
-    control(L"BUTTON",L"登录 Windows 时启动",IDC_CHK_AUTOSTART,32,273,360,42,WS_TABSTOP|BS_AUTOCHECKBOX);
+    if(g_packaged) button(L"管理 Windows 启动应用",IDC_CHK_AUTOSTART,32,277,265,34);
+    else control(L"BUTTON",L"登录 Windows 时启动",IDC_CHK_AUTOSTART,32,273,360,42,WS_TABSTOP|BS_AUTOCHECKBOX);
     HWND edit=control(L"EDIT",L"",IDC_EDIT_BLACKLIST,441,235,334,172,WS_TABSTOP|WS_VSCROLL|
                      ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN);
     SetWindowSubclass(edit,BlacklistTabSubclass,1,0);
@@ -240,6 +268,6 @@ void CreateSettingsWindow() {
     button(L"恢复默认值",IDC_BTN_RESET,32,463,109,34);
     button(L"取消",IDC_BTN_CLOSE,564,463,86,34);
     button(L"保存并应用",IDC_BTN_SAVE,659,463,125,34);
-    for(int id:{IDC_PAGE_TUNE,IDC_PAGE_GENERAL,IDC_MODE,IDC_BTN_RESET,IDC_BTN_CLOSE,IDC_BTN_SAVE}) visible(id,true);
+    for(int id:{IDC_PAGE_TUNE,IDC_PAGE_GENERAL,IDC_MODE,IDC_LANGUAGE,IDC_BTN_RESET,IDC_BTN_CLOSE,IDC_BTN_SAVE}) visible(id,true);
     RefreshSettingsControls(); SelectSettingsPage(0);
 }

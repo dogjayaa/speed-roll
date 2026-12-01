@@ -74,6 +74,8 @@ $compileArgs = @(
     "-limm32",
     "-ladvapi32",
     "-lpsapi",
+    "-lole32",
+    "-luuid",
     "-lcomctl32"
 )
 if (Test-Path -LiteralPath $resourceObject) {

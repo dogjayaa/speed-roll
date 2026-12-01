@@ -1,5 +1,7 @@
 # speed roll
 
+**简体中文** | [English](README.en.md)
+
 > [!IMPORTANT]
 > **首次运行前请注意：当前 Windows 便携版未使用代码签名证书。** 打开时，Microsoft Defender SmartScreen 可能提示“Windows 已保护你的电脑”或显示“未知发布者”。这条提示本身不是病毒检测结果，也不是文件安全的证明。
 >
@@ -17,6 +19,8 @@ speed roll 是一个纯原生 C++17 / Win32 API 编写的轻量级 Windows 鼠�
 
 ## 运行
 
+从 1.0.6 开始，首次启动默认跟随 Windows 显示语言（中文系统用简体中文，其余用英文）。在设置窗口顶部点击 **English / 简体中文** 即时切换；语言选择立即保存，未应用的滚轮参数不会丢失。
+
 - 双击 `speed roll.exe`：静默启动到系统托盘，不显示主窗口。
 - 托盘图标悬停：查看当前模式/状态。
 - 托盘图标双击：打开参数设置。
@@ -24,10 +28,10 @@ speed roll 是一个纯原生 C++17 / Win32 API 编写的轻量级 Windows 鼠�
 
 ## 文件校验
 
-1. 在下载的 EXE 所在文件夹打开 PowerShell。以 v1.0.5 为例：
+1. 在下载的 EXE 所在文件夹打开 PowerShell。以 v1.0.6 为例：
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath '.\speed-roll-1.0.5-win64.exe'
+   Get-FileHash -Algorithm SHA256 -LiteralPath '.\speed-roll-1.0.6-win64.exe'
    ```
 
 2. 将输出的 `Hash` 与**同一版本**发布说明中的 `EXE SHA-256` 逐位对比，大小写不影响结果。如果下载的是 ZIP，先解压，把命令中的文件名换成 `speed roll.exe`；不要拿 ZIP 的哈希和 EXE 的哈希比较。
@@ -61,7 +65,7 @@ speed roll 是一个纯原生 C++17 / Win32 API 编写的轻量级 Windows 鼠�
 
 ## 配置
 
-配置文件是与 exe 同目录的 `config.ini`：
+便携版在 EXE 同目录读写 `config.ini`；MSIX 版使用 `%LOCALAPPDATA%\Packages\<包系列名>\LocalState\config.ini`。`Language` 可设为 `zh-CN` 或 `en`，删除该键后重新启动即可恢复跟随系统。
 
 ```ini
 [speed roll]
@@ -85,7 +89,7 @@ DisabledProcesses=
 
 `DisabledProcesses` 使用分号分隔的进程名（不需要 `.exe`，不区分大小写）。设置窗口中的多行文本框每行填一个进程名即可。
 
-参数设置窗口使用微软雅黑 UI，支持以上数值参数、防缩放失控、开机静默启动和黑名单编辑。鼠标悬停在参数标签、输入框、复选框或黑名单上时，会显示对应中文说明。窗口中的“恢复默认值”会把所有数值参数、防缩放选项和黑名单填回默认值；开机自启是系统注册状态，恢复默认值时保持不变。之后再点击“保存并立即生效”写入配置。保存后会立即生效，并写入 `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`（开机自启值名为 `speed roll`，旧版 `WheelAccel` 值会自动迁移）。旧的 `HyperMultiplier` 键会在保存时自动移除。
+“恢复默认值”重置数值、防缩放选项和排除列表，不改语言或开机自启；点“保存并应用”后才写入这些滚轮设置。便携版通过当前用户的 `Run` 注册表项管理自启。MSIX 版不写该注册表项：在“通用设置 → 管理 Windows 启动应用”中通过系统设置管理。
 
 ## 构建
 
@@ -108,7 +112,7 @@ windres --codepage=65001 -O coff -I . -i speed-roll.rc -o build\speed-roll.res
 g++ -std=c++17 -Os -s -mwindows -municode -static -static-libgcc -static-libstdc++ ^
     -ffunction-sections -fdata-sections -Wl,--gc-sections ^
     -o "speed roll.exe" main.cpp build\speed-roll.res ^
-    -luser32 -lshell32 -lgdi32 -limm32 -ladvapi32 -lpsapi -lcomctl32
+    -luser32 -lshell32 -lgdi32 -limm32 -ladvapi32 -lpsapi -lcomctl32 -lole32 -luuid
 ```
 
 `speed roll.ico` 包含 16/20/24/32/40/48/64/128/256 多档尺寸（小尺寸 DIB，大尺寸 PNG），因此资源管理器、任务栏、托盘和标题栏都能取到原生尺寸，不必缩放 64 px 位图。
@@ -118,10 +122,26 @@ g++ -std=c++17 -Os -s -mwindows -municode -static -static-libgcc -static-libstdc
 在仓库根目录用 MinGW-w64 运行。测试直接调用滚轮处理函数和投递线程，使用模拟窗口、按键和输入出口，不安装全局钩子，不会滚动桌面。
 
 ```powershell
-New-Item -ItemType Directory -Force build | Out-Null
-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -static tests/wheel_tests.cpp -o build/wheel-tests.exe -luser32 -lshell32 -lgdi32 -limm32 -ladvapi32 -lpsapi -lcomctl32
-if ($LASTEXITCODE -eq 0) { & .\build\wheel-tests.exe }
+.\tests\run.ps1
 ```
+
+## MSIX 打包
+
+需要 64 位 MinGW-w64 和 Windows SDK 的 `MakeAppx.exe`。在仓库根目录运行：
+
+```powershell
+.\packaging\build-msix.ps1
+```
+
+如果工具未加入 PATH 且未安装到 SDK 默认目录，传 `-MakeAppx '工具的完整路径'`。脚本构建 x64 EXE、生成图标、打包、再解包比对文件哈希。默认输出位于 `build\msix\`，文件名含 `local-preview`；它使用测试标识，**未签名、未上架，不是给普通用户双击安装的商店版**。
+
+正式提交前，在 Partner Center 为应用保留名称，并从“产品标识”复制以下三项。用实际值替换示例，重建 `store.msix` 后上传审核：
+
+```powershell
+.\packaging\build-msix.ps1 -IdentityName '<Package/Identity/Name>' -Publisher '<Package/Identity/Publisher>' -PublisherDisplayName '<Package/Properties/PublisherDisplayName>'
+```
+
+包声明 `runFullTrust`，审核备注应说明：这是在当前用户会话运行的 Win32 托盘应用，使用鼠标钩子和模拟输入实现滚轮加速；双击托盘图标打开设置。正式提交前还应在有包身份的安装环境实测配置保存、开机启动和滚轮。商店审核与签名不由此脚本完成。
 
 ## 实现要点
 
@@ -130,7 +150,7 @@ if ($LASTEXITCODE -eq 0) { & .\build\wheel-tests.exe }
 - 进程名走 `PID -> 名称` 缓存（上限 512 条，超限清空），前台进程由 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 事件更新；进程以 `HIGH_PRIORITY_CLASS` 运行，通过 `SetProcessInformation(ProcessPowerThrottling)` 关闭 Win11 的 EcoQoS 执行节流，钩子线程为 `THREAD_PRIORITY_HIGHEST`。
 - 应用图标由 `speed-roll.rc` 以资源 ID `IDI_APP_ICON`（101）嵌入，启动时用 `LoadImageW` 按 `SM_CXICON` / `SM_CXSMICON` 取对应尺寸；托盘使用小图标，窗口类同时设置 `hIcon` 和 `hIconSm`。资源缺失时才回退到 `CreateAppIcon()` 运行时绘制的 64 px 图标。
 - `WH_MOUSE_LL` 全局钩子；垂直滚轮、水平滚轮和侧键补发全部通过 `SendInput(INPUT_MOUSE)` 注入（不再使用 `mouse_event`），所有模拟输入在 `dwExtraInfo` 中携带 `0x57414343`，钩子检测到后直接放行，避免自触发死循环。
-- 可选诊断：exe 同目录放置 `diagnostics.on` 后，会把滚轮投递延迟、回调耗时按 5 秒聚合写入 `diagnostics.log`，不影响正常使用。
+- 可选诊断：在 `config.ini` 所在目录放置 `diagnostics.on` 后，会把滚轮投递延迟、回调耗时按 5 秒聚合写入同目录的 `diagnostics.log`。
 - 模拟鼠标事件不在钩子回调内同步调用，而是写入无锁单生产者/单消费者队列，由独立的高优先级注入线程执行 `SendInput`，避免低层钩子重入和同线程注入把输入队列堵住（实测加速压力下投递延迟从 20–300 ms 降到 ≤1 ms）。
 - 普通模式下未使用侧键的滚动原生放行。
 - 前进键 + 滚轮使用缓存的前台顶层窗口，在独立异步线程中用 `keybd_event` 分步发送 `VK_LCONTROL` + `VK_HOME`/`VK_END`，每步间隔 15 ms。
@@ -144,5 +164,5 @@ if ($LASTEXITCODE -eq 0) { & .\build\wheel-tests.exe }
 - Windows 11 x64
 - MinGW-W64 GCC 16.2.0 (UCRT, POSIX, SEH)
 - 可执行文件的实际字节数由构建脚本输出。
-- 仅依赖 Windows 系统 DLL（USER32、GDI32、SHELL32、ADVAPI32、COMCTL32、IMM32、KERNEL32 及系统 UCRT API Set）；无 libgcc / libstdc++ / winpthread 导入。
+- 仅依赖 Windows 系统 DLL；无 libgcc / libstdc++ / winpthread 导入。
 - 私有工作集：空闲约 0.12 MB，设置窗口打开约 0.73 MB；私有提交约 1.65–1.94 MB。

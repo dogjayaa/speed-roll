@@ -15,12 +15,14 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commctrl.h>
 #include <imm.h>
 #include <psapi.h>
 
 #include "resource.h"
 #include "wheel_motion.h"
+#include "ui_language.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +41,7 @@
 #include <vector>
 
 namespace {
+using ui::tr;
 
 constexpr ULONG_PTR kInjectedTag = 0x57414343;  // "WACC"
 constexpr UINT kTrayMessage = WM_APP + 1;
@@ -89,7 +92,7 @@ enum SettingsId : int {
     IDC_BTN_CLOSE,
     IDC_PAGE_TUNE, IDC_PAGE_GENERAL,
     IDC_PROFILE_SOFT, IDC_PROFILE_DEFAULT, IDC_PROFILE_FAST,
-    IDC_MODE, IDC_STEP_FIRST = 2100,
+    IDC_MODE, IDC_LANGUAGE, IDC_STEP_FIRST = 2100,
 };
 int g_settingsPage = 0;
 void SelectSettingsPage(int page);
@@ -131,8 +134,11 @@ UINT g_taskbarCreatedMessage = 0;
 Config g_config;
 bool g_hyperMode = true;
 bool g_autoStart = false;
+bool g_packaged = false;
 std::wstring g_exePath;
-std::wstring g_exeDir;
+std::wstring g_dataDir;
+struct CaptionBinding { HWND window; const wchar_t* zh; bool tooltip; };
+std::vector<CaptionBinding> g_captions;
 std::wstring g_exeName;
 std::wstring g_configPath;
 std::wstring g_lastActiveProcess;
@@ -483,7 +489,34 @@ double ReadIniDouble(const wchar_t* key, double fallback) {
     return value;
 }
 
+bool InitDataDirectory(std::wstring& directory) {
+    using GetFamily = LONG(WINAPI*)(UINT32*, PWSTR);
+    GetFamily getFamily = nullptr;
+    auto address = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentPackageFamilyName");
+    static_assert(sizeof(address)==sizeof(getFamily));
+    std::memcpy(&getFamily,&address,sizeof(address));
+    if (!getFamily) return true;
+    UINT32 length=0;
+    const LONG result=getFamily(&length,nullptr);
+    if (result==APPMODEL_ERROR_NO_PACKAGE) return true;
+    if (result!=ERROR_INSUFFICIENT_BUFFER || !length) return false;
+    std::vector<wchar_t> family(length);
+    if (getFamily(&length,family.data())!=ERROR_SUCCESS) return false;
+    PWSTR base=nullptr;
+    // Same flag as KF_FLAG_NO_PACKAGE_REDIRECTION in newer SDK headers.
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_NO_APPCONTAINER_REDIRECTION,nullptr,&base))) return false;
+    directory=std::wstring(base)+L"\\Packages\\"+family.data()+L"\\LocalState";
+    CoTaskMemFree(base);
+    const int created=SHCreateDirectoryExW(nullptr,directory.c_str(),nullptr);
+    g_packaged=true;
+    return created==ERROR_SUCCESS || created==ERROR_ALREADY_EXISTS;
+}
+
 void LoadConfig() {
+    wchar_t lang[16]{};
+    GetPrivateProfileStringW(kIniSection,L"Language",L"",lang,16,g_configPath.c_str());
+    ui::english=_wcsicmp(lang,L"en")==0 ||
+        (_wcsicmp(lang,L"zh-CN")!=0 && PRIMARYLANGID(GetUserDefaultUILanguage())!=LANG_CHINESE);
     g_config.fastThreshold = ReadIniDouble(L"FastThreshold", kDefaultFastThreshold);
     g_config.minFastTicks = static_cast<int>(
         GetPrivateProfileIntW(kIniSection, L"MinFastTicks", kDefaultMinFastTicks,
@@ -541,6 +574,7 @@ bool SaveConfig() {
 }
 
 bool QueryAutoStart() {
+    if (g_packaged) return false; // The Store view links to the Windows startup manager.
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
         return false;
@@ -565,6 +599,7 @@ bool QueryAutoStart() {
 }
 
 bool SetAutoStart(bool enabled, DWORD* errorCode = nullptr) {
+    if (g_packaged) return true;
     HKEY key = nullptr;
     LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key);
     if (result == ERROR_FILE_NOT_FOUND) {
@@ -654,7 +689,7 @@ void DumpWheelDiagnostics() {
         g_diagDelayBuckets[3], g_diagDelayBuckets[4], g_diagDelayBuckets[5],
         static_cast<double>(g_diagDelaySumMs) / count, g_diagDelayMaxMs,
         static_cast<double>(g_diagWorkSumUs) / count / 1000.0, g_diagWorkMaxUs);
-    HANDLE file = CreateFileW((g_exeDir + L"\\diagnostics.log").c_str(), FILE_APPEND_DATA,
+    HANDLE file = CreateFileW((g_dataDir + L"\\diagnostics.log").c_str(), FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
@@ -876,7 +911,7 @@ void UpdateTrayTooltip();
 void ToggleHyperMode() {
     g_hyperMode = !g_hyperMode;
     ResetWheelAcceleration();
-    ShowToast(g_hyperMode ? L"已切换到极速模式" : L"已切换到普通模式");
+    ShowToast(tr(g_hyperMode ? L"已切换到极速模式" : L"已切换到普通模式"));
     UpdateTrayTooltip();
     if (g_settingsWindow) {
         InvalidateRect(g_settingsWindow, nullptr, TRUE);
@@ -910,7 +945,7 @@ bool HandleWheel(const MSLLHOOKSTRUCT& info) {
             // Uses the cached top-level foreground window instead of a
             // WindowFromPoint lookup inside the hook callback.
             StartDocumentExtremeAsync(direction > 0, g_currentForegroundWindow);
-            ShowToast(direction > 0 ? L"已直达顶部" : L"已直达底部");
+            ShowToast(tr(direction > 0 ? L"已直达顶部" : L"已直达底部"));
         }
         ResetWheelAcceleration();
         return true;
@@ -1430,11 +1465,11 @@ void UpdateTrayTooltip() {
     }
     std::wstring tip = L"speed roll | ";
     if (g_config.globalDisabled) {
-        tip += L"已全局禁用";
+        tip += tr(L"已全局禁用");
     } else {
-        tip += g_hyperMode ? L"极速模式" : L"普通模式";
+        tip += tr(g_hyperMode ? L"极速模式" : L"普通模式");
         if (!g_config.disabledProcesses.empty()) {
-            tip += L" | 黑名单 ";
+            tip += tr(L" | 黑名单 ");
             tip += std::to_wstring(g_config.disabledProcesses.size());
         }
     }
@@ -1455,7 +1490,7 @@ void AddTrayIcon() {
     g_trayData.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_trayData.uCallbackMessage = kTrayMessage;
     g_trayData.hIcon = g_appIconSmall ? g_appIconSmall : g_appIcon;
-    lstrcpynW(g_trayData.szTip, L"speed roll | 极速模式", _countof(g_trayData.szTip));
+    lstrcpynW(g_trayData.szTip, L"speed roll", _countof(g_trayData.szTip));
     Shell_NotifyIconW(NIM_ADD, &g_trayData);
     UpdateTrayTooltip();
 }
@@ -1527,9 +1562,9 @@ void SaveSettingsFromUI() {
             *field.destination < field.minimum || *field.destination > field.maximum) {
             wchar_t message[256]{};
             std::swprintf(message, _countof(message),
-                          L"%ls 必须是 %.1f 到 %.1f 之间的数字。", field.name,
+                          tr(L"%ls 必须是 %.1f 到 %.1f 之间的数字。"), field.name,
                           field.minimum, field.maximum);
-            MessageBoxW(g_settingsWindow, message, L"参数错误", MB_OK | MB_ICONWARNING);
+            MessageBoxW(g_settingsWindow, message, tr(L"参数错误"), MB_OK | MB_ICONWARNING);
             SelectSettingsPage(0);
             SetFocus(GetDlgItem(g_settingsWindow, field.id));
             return;
@@ -1539,8 +1574,8 @@ void SaveSettingsFromUI() {
     if (!ParseInt(GetControlText(g_settingsWindow, IDC_EDIT_MIN_TICKS), minTicks) ||
         minTicks < 1 || minTicks > 24) {
         MessageBoxW(g_settingsWindow,
-                    L"MinFastTicks 必须是 1 到 24 之间的整数。",
-                    L"参数错误", MB_OK | MB_ICONWARNING);
+                    tr(L"MinFastTicks 必须是 1 到 24 之间的整数。"),
+                    tr(L"参数错误"), MB_OK | MB_ICONWARNING);
         SelectSettingsPage(0);
         SetFocus(GetDlgItem(g_settingsWindow, IDC_EDIT_MIN_TICKS));
         return;
@@ -1561,8 +1596,8 @@ void SaveSettingsFromUI() {
 
     if (!SaveConfig()) {
         MessageBoxW(g_settingsWindow,
-                    L"无法写入 config.ini，请确认程序所在目录可写。",
-                    L"保存失败", MB_OK | MB_ICONERROR);
+                    tr(L"无法写入配置目录中的 config.ini。"),
+                    tr(L"保存失败"), MB_OK | MB_ICONERROR);
         return;
     }
 
@@ -1576,11 +1611,11 @@ void SaveSettingsFromUI() {
     ShowWindow(g_settingsWindow, SW_HIDE);
 
     if (autoStartOk) {
-        ShowToast(L"配置已保存并生效");
+        ShowToast(tr(L"配置已保存并生效"));
     } else {
         wchar_t warning[128]{};
         std::swprintf(warning, _countof(warning),
-                      L"⚠️ 配置已保存，但开机自启设置失败 (%lu)", autoStartError);
+                      tr(L"配置已保存，但开机自启设置失败 (%lu)"), autoStartError);
         ShowToast(warning);
     }
 }
@@ -1639,8 +1674,9 @@ void AddTooltip(HWND parent, HWND control, const wchar_t* text) {
     toolInfo.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
     toolInfo.hwnd = parent;
     toolInfo.uId = reinterpret_cast<UINT_PTR>(control);
-    toolInfo.lpszText = const_cast<LPWSTR>(text);
+    toolInfo.lpszText = const_cast<LPWSTR>(tr(text));
     SendMessageW(g_tooltipWindow, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&toolInfo));
+    g_captions.push_back({control,text,true});
 
 }
 
@@ -1794,6 +1830,7 @@ LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message, WPARAM wParam, LP
             }
             break;
         case WM_DESTROY:
+            g_captions.clear();
             if (g_tooltipWindow) {
                 DestroyWindow(g_tooltipWindow);
                 g_tooltipWindow = nullptr;
@@ -1815,11 +1852,11 @@ void ToggleCurrentProcessBlacklist() {
     if (it == g_config.disabledProcesses.end()) {
         g_config.disabledProcesses.push_back(name);
         SaveConfig();
-        ShowToast(L"已在 " + name + L" 中禁用加速");
+        ShowToast(ui::english ? L"Acceleration disabled for " + name : L"已在 " + name + L" 中禁用加速");
     } else {
         g_config.disabledProcesses.erase(it);
         SaveConfig();
-        ShowToast(L"已恢复 " + name + L" 的滚轮加速");
+        ShowToast(ui::english ? L"Acceleration restored for " + name : L"已恢复 " + name + L" 的滚轮加速");
     }
     ResetWheelAcceleration();
     UpdateTrayTooltip();
@@ -1832,14 +1869,14 @@ void ShowTrayMenu() {
     if (!menu) {
         return;
     }
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, L"打开参数设置");
-    AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MODE, L"切换模式 (普通 / 极速)");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, tr(L"打开参数设置"));
+    AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MODE, tr(L"切换模式 (普通 / 极速)"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_config.globalDisabled ? MF_CHECKED : MF_UNCHECKED),
-                IDM_GLOBAL_DISABLE, L"禁用所有程序 (Disable for All Apps)");
+                IDM_GLOBAL_DISABLE, tr(L"禁用所有程序"));
 
     if (!g_lastActiveProcess.empty()) {
-        std::wstring label = L"在 " + g_lastActiveProcess + L" 中禁用加速";
+        std::wstring label = ui::english ? L"Disable for " + g_lastActiveProcess : L"在 " + g_lastActiveProcess + L" 中禁用加速";
         UINT flags = MF_STRING;
         if (IsBlacklisted(g_lastActiveProcess)) {
             flags |= MF_CHECKED;
@@ -1848,7 +1885,7 @@ void ShowTrayMenu() {
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出程序");
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, tr(L"退出程序"));
     SetMenuDefaultItem(menu, IDM_OPEN_SETTINGS, FALSE);
 
     POINT cursor{};
@@ -1871,8 +1908,8 @@ void ShowTrayMenu() {
             g_config.globalDisabled = !g_config.globalDisabled;
             SaveConfig();
             ResetWheelAcceleration();
-            ShowToast(g_config.globalDisabled ? L"已禁用所有程序的滚轮加速"
-                                              : L"已恢复所有程序的滚轮加速");
+            ShowToast(ui::english ? (g_config.globalDisabled ? L"Scrolling disabled for all apps" : L"Scrolling enabled for all apps")
+                                  : (g_config.globalDisabled ? L"已禁用所有程序的滚轮加速" : L"已恢复所有程序的滚轮加速"));
             UpdateTrayTooltip();
             break;
         case IDM_DISABLE_CURRENT_APP:
@@ -2026,11 +2063,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     InitCommonControlsEx(&commonControls);
 
     g_exePath = GetModuleFilePath();
-    g_exeDir = GetDirectoryName(g_exePath);
+    g_dataDir = GetDirectoryName(g_exePath);
+    ui::english=PRIMARYLANGID(GetUserDefaultUILanguage())!=LANG_CHINESE;
+    if (!InitDataDirectory(g_dataDir)) {
+        MessageBoxW(nullptr,tr(L"无法打开应用数据目录。"),L"speed roll",MB_OK|MB_ICONERROR);
+        return 1;
+    }
     g_exeName = NormalizeProcessName(g_exePath);
-    g_configPath = g_exeDir + L"\\config.ini";
+    g_configPath = g_dataDir + L"\\config.ini";
     g_diagEnabled =
-        GetFileAttributesW((g_exeDir + L"\\diagnostics.on").c_str()) != INVALID_FILE_ATTRIBUTES;
+        GetFileAttributesW((g_dataDir + L"\\diagnostics.on").c_str()) != INVALID_FILE_ATTRIBUTES;
 
     QueryPerformanceFrequency(&g_qpcFrequency);
     LoadConfig();
@@ -2046,7 +2088,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CreateFonts();
     g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     if (!RegisterWindowClasses() || !CreateMainWindow()) {
-        MessageBoxW(nullptr, L"speed roll 初始化失败。", L"speed roll",
+        MessageBoxW(nullptr, tr(L"speed roll 初始化失败。"), L"speed roll",
                     MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -2068,14 +2110,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     if (!g_injectThread) {
-        MessageBoxW(nullptr, L"无法启动滚轮投递线程。", L"speed roll", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, tr(L"无法启动滚轮投递线程。"), L"speed roll", MB_OK | MB_ICONERROR);
         if (g_injectEvent) CloseHandle(g_injectEvent);
         DestroyWindow(g_mainWindow);
         return 1;
     }
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, instance, 0);
     if (!g_mouseHook) {
-        MessageBoxW(nullptr, L"无法安装全局鼠标钩子。", L"speed roll",
+        MessageBoxW(nullptr, tr(L"无法安装全局鼠标钩子。"), L"speed roll",
                     MB_OK | MB_ICONERROR);
         DestroyWindow(g_mainWindow);
         return 1;

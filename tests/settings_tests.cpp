@@ -35,7 +35,12 @@ static void snapshot(const char* path) {
 }
 
 int main(int argc,char** argv) {
-    assert(argc==4); SetProcessDPIAware(); g_instance=GetModuleHandleW(nullptr);
+    assert(argc==4||argc==5); SetProcessDPIAware(); g_instance=GetModuleHandleW(nullptr);
+    wchar_t temp[MAX_PATH]{}, ini[MAX_PATH]{};
+    assert(GetTempPathW(MAX_PATH,temp) && GetTempFileNameW(temp,L"srl",0,ini));
+    g_configPath=ini;
+    const bool startEnglish=argc==5 && std::strcmp(argv[4],"en")==0;
+    ui::english=startEnglish;
     INITCOMMONCONTROLSEX cc{sizeof(cc),ICC_WIN95_CLASSES}; InitCommonControlsEx(&cc);
     CreateFonts(std::atoi(argv[1])); assert(RegisterWindowClasses()); CreateSettingsWindow();
     SetWindowPos(g_settingsWindow,nullptr,-16000,-16000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
@@ -48,9 +53,21 @@ int main(int argc,char** argv) {
     click(IDC_PAGE_GENERAL); assert(g_settingsPage==1);
     assert(!(GetWindowLongPtrW(GetDlgItem(g_settingsWindow,IDC_EDIT_FAST),GWL_STYLE)&WS_VISIBLE));
     SetControlText(g_settingsWindow,IDC_EDIT_BLACKLIST,L"example.exe");
+    click(IDC_LANGUAGE);
+    assert(ui::english!=startEnglish);
+    assert(GetControlText(g_settingsWindow,IDC_BTN_SAVE)==(ui::english?L"Save and apply":L"保存并应用"));
+    assert(GetControlText(g_settingsWindow,IDC_EDIT_MAX)==L"12.5" && g_settingsPage==1);
+    ui::english=startEnglish; LoadConfig(); assert(ui::english!=startEnglish);
+    click(IDC_LANGUAGE);
     click(IDC_PAGE_TUNE); click(IDC_PAGE_GENERAL);
     assert(GetControlText(g_settingsWindow,IDC_EDIT_BLACKLIST)==L"example.exe");
     click(IDC_BTN_RESET); assert(!studio::dirty());
-    snapshot(argv[3]); DestroyWindow(g_settingsWindow); DeleteFonts();
-    std::puts("PASS: layout bounds, profiles, stepper, draft retention, reset, native snapshots");
+    snapshot(argv[3]); DestroyWindow(g_settingsWindow);
+    g_packaged=true; CreateSettingsWindow();
+    assert(GetControlText(g_settingsWindow,IDC_CHK_AUTOSTART)==tr(L"管理 Windows 启动应用"));
+    assert((GetWindowLongPtrW(GetDlgItem(g_settingsWindow,IDC_CHK_AUTOSTART),GWL_STYLE)&BS_TYPEMASK)==BS_OWNERDRAW);
+    assert(!QueryAutoStart() && SetAutoStart(true));
+    DestroyWindow(g_settingsWindow); DeleteFonts();
+    assert(DeleteFileW(ini));
+    std::puts("PASS: layout, profiles, edits, language switching/persistence, Store startup UI, native snapshots");
 }
