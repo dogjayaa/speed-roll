@@ -6,9 +6,9 @@
 
 speed roll 是一个纯原生 C++17 / Win32 API 编写的轻量级 Windows 鼠标滚轮增强工具。它用低层鼠标钩子实现滚轮变速、侧键复用、无焦点 Toast 和系统托盘黑名单，不依赖任何第三方 DLL。
 
-![speed roll 设置界面](preview-dashboard-v3.png)
+![滚动调校：手感预设、数值步进与实时加速曲线](preview-tuning.png)
 
-![参数悬停说明](preview-tooltip-v2.png)
+![通用设置：系统行为与排除的应用](preview-general.png)
 
 ## 运行
 
@@ -33,22 +33,16 @@ speed roll 是一个纯原生 C++17 / Win32 API 编写的轻量级 Windows 鼠�
 
 ## 界面
 
-- 双栏仪表盘布局：左侧品牌/状态栏，右侧偏好设置内容区。
-- 顶部三张概览卡：当前模式、快滚阈值、最大倍率。
-- 侧键动作三栏展示，模式切换说明使用整块专业蓝高亮。
-- 双列设置卡片：左侧“滚轮加速”含 5 个参数和加速曲线预览，右侧“行为与兼容”“进程黑名单”。
-- 深海军蓝扁平标题栏与侧栏融合，无渐变、无重投影。
-- 专业蓝 `#1D4ED8` 强调色、`#F8FAFC` 画布与白色描边卡片。
-- 输入框获得焦点时显示蓝色轮廓与左侧强调条，操作按钮使用 2px 焦点环。
-- 参数标签、输入框、复选框和黑名单均支持暗色鼠标悬停说明。
-- 托盘和窗口使用新的蓝色圆角滚轮图标。
+- **滚动调校**：轻柔、标准、迅捷三个预设只改变竖向加速参数。五项数值都可以直接输入或用加减按钮调节。曲线随草稿变化，横轴是单格耗时，纵轴是滚动倍率。
+- **通用设置**：集中管理缩放保护、登录时启动和排除的应用。切页保留草稿；点击“保存并应用”才写入，取消放弃本次编辑。
+- 右上角显示当前模式，点击可立即切换；全局禁用时显示已暂停。底部始终可见保存、取消与恢复默认值。
 
 ## 双模式
 
 - **普通模式**：完全原生的 1:1 滚轮。不拦截、不注入、不加速，无论滚多快都保持单格滚动。
-- **极速模式（开机默认启用）**：只有连续同向、快速（单格间隔小于 `FastThreshold`）的滚轮才会累计 `fastStreak`。
-  - 出现停顿、慢滚或反向时，`fastStreak` 和余数清零，当格强制 1x。
-  - `fastStreak` 达到 `MinFastTicks` 后，才按 `MaxMultiplier` / `CurvePower` 曲线加速。
+- **极速模式（开机默认启用）**：以 120 个滚轮单位为一格；速度按每格耗时计算，不把高精度滚轮的每条小额消息都算作一格。
+  - 出现慢滚或反向时，累计距离和余数清零，当前事件保持原生距离。
+  - 连续同向快滚的距离达到 `MinFastTicks` 后，才按 `MaxMultiplier` / `CurvePower` 曲线补发额外滚动。
   - 默认 `MinFastTicks=3`：从静止起步的首格以 1x 重置计数，随后连续同向快滚计数达到 3，即从第 4 个滚轮格开始加速；日常慢滚仍然保持 1x。
 - 按住 `Ctrl` 或 `Alt` 时，极速模式也强制恢复 1x，避免缩放失控。
 
@@ -83,7 +77,7 @@ DisabledProcesses=
 | `MinFastTicks` | `3` | 1 ~ 24 | 触发加速所需的连续快滚计数 |
 | `MaxMultiplier` | `8.0` | 1 ~ 100 | 曲线最大倍率 |
 | `CurvePower` | `1.8` | 0.1 ~ 10 | 加速曲线陡峭度 |
-| `HorizontalMultiplier` | `1.0` | 0.1 ~ 20 | 按住后退键时的横向滚动倍率 |
+| `HorizontalMultiplier` | `1.0` | 0.1 ~ 20 | 按住后退键时的横向滚动倍率；如 0.5× 时同向滚两格，横向走一格 |
 
 `DisabledProcesses` 使用分号分隔的进程名（不需要 `.exe`，不区分大小写）。设置窗口中的多行文本框每行填一个进程名即可。
 
@@ -115,17 +109,27 @@ g++ -std=c++17 -Os -s -mwindows -municode -static -static-libgcc -static-libstdc
 
 `speed roll.ico` 包含 16/20/24/32/40/48/64/128/256 多档尺寸（小尺寸 DIB，大尺寸 PNG），因此资源管理器、任务栏、托盘和标题栏都能取到原生尺寸，不必缩放 64 px 位图。
 
+## 回归测试
+
+在仓库根目录用 MinGW-w64 运行。测试直接调用滚轮处理函数和投递线程，使用模拟窗口、按键和输入出口，不安装全局钩子，不会滚动桌面。
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -static tests/wheel_tests.cpp -o build/wheel-tests.exe -luser32 -lshell32 -lgdi32 -limm32 -ladvapi32 -lpsapi -lcomctl32
+if ($LASTEXITCODE -eq 0) { & .\build\wheel-tests.exe }
+```
+
 ## 实现要点
 
-- 低层鼠标钩子只处理 `WM_MOUSEWHEEL` / `WM_XBUTTONDOWN` / `WM_XBUTTONUP`，其余消息在入口立即 `CallNextHookEx` 放行；滚动路径只读 `SetWinEventHook` 缓存的前台窗口进程名，不再调用 `WindowFromPoint` / `GetWindowThreadProcessId`，黑名单按前台进程判定，`Ctrl`/`Alt` 用 `GetKeyState` 读取；普通 1x 滚动、禁用状态和防缩放一律原生放行，只有聚合后 `>= 2` 格才拦截并注入，避免打断 Windows 11 的平滑滚轮管线。
-- 加速量以“逐格、带节奏”的方式注入：Windows 的输入队列会把在目标线程取走之前连续到达的滚轮输入合并成一条 `WM_MOUSEWHEEL`（delta 相加），所以把 5 格打包成一条 600 的消息时，微信这类“每条滚轮消息只算一格”的自绘列表只会滚一格。现在按 5 ms 间隔逐格 `SendInput`（单格 delta 恒为 120，上限约 200 格/秒），目标线程能把每一格当成独立消息处理；待注入格数上限 64，持续狂滚也不会堆积延迟。方向或坐标轴中途翻转时会先把旧格立即补发。
+- 竖向加速始终放行硬件的原始滚动，只把额外距离累计为整格补发。横滚单独累计余数。黑名单仍按前台进程判定。
+- 每批待发送滚动绑定前台窗口和当前状态；投递线程每格检查窗口、状态以及启用防缩放时的 Ctrl/Alt。切窗、切模式、修改禁用状态或改变滚动方向时丢弃旧批次，不再突发补齐。待发送上限仍为 64 格；目标间隔 5 ms，实际间隔取决于系统调度。
 - 进程名走 `PID -> 名称` 缓存（上限 512 条，超限清空），前台进程由 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 事件更新；进程以 `HIGH_PRIORITY_CLASS` 运行，通过 `SetProcessInformation(ProcessPowerThrottling)` 关闭 Win11 的 EcoQoS 执行节流，钩子线程为 `THREAD_PRIORITY_HIGHEST`。
 - 应用图标由 `speed-roll.rc` 以资源 ID `IDI_APP_ICON`（101）嵌入，启动时用 `LoadImageW` 按 `SM_CXICON` / `SM_CXSMICON` 取对应尺寸；托盘使用小图标，窗口类同时设置 `hIcon` 和 `hIconSm`。资源缺失时才回退到 `CreateAppIcon()` 运行时绘制的 64 px 图标。
 - `WH_MOUSE_LL` 全局钩子；垂直滚轮、水平滚轮和侧键补发全部通过 `SendInput(INPUT_MOUSE)` 注入（不再使用 `mouse_event`），所有模拟输入在 `dwExtraInfo` 中携带 `0x57414343`，钩子检测到后直接放行，避免自触发死循环。
 - 可选诊断：exe 同目录放置 `diagnostics.on` 后，会把滚轮投递延迟、回调耗时按 5 秒聚合写入 `diagnostics.log`，不影响正常使用。
 - 模拟鼠标事件不在钩子回调内同步调用，而是写入无锁单生产者/单消费者队列，由独立的高优先级注入线程执行 `SendInput`，避免低层钩子重入和同线程注入把输入队列堵住（实测加速压力下投递延迟从 20–300 ms 降到 ≤1 ms）。
-- 普通模式的滚轮事件直接 `CallNextHookEx` 放行；只有极速模式才累计 `fastStreak` 并可能注入倍速滚轮。
-- 前进键 + 滚轮会捕获鼠标下顶层窗口并在注入前置前，然后在独立异步线程中用 `keybd_event` 分步发送 `VK_LCONTROL` + `VK_HOME`/`VK_END`，每步间隔 15 ms，兼容浏览器、WPS、金山文档和 LibreOffice。
+- 普通模式下未使用侧键的滚动原生放行。
+- 前进键 + 滚轮使用缓存的前台顶层窗口，在独立异步线程中用 `keybd_event` 分步发送 `VK_LCONTROL` + `VK_HOME`/`VK_END`，每步间隔 15 ms。
 - `Home`/`End` 的按下与抬起均带 `KEYEVENTF_EXTENDEDKEY` 和 `MapVirtualKeyW` 扫描码，避免被办公软件误判为小键盘键；`VK_LCONTROL` 最后一定会释放。
 - `QueryPerformanceCounter` 计算滚轮间隔；反转、慢滚、停顿或 `Ctrl`/`Alt` 防缩放保护都会清空余数和快滚计数。
 - 托盘右键菜单在每次弹出时动态重建，并根据 `lastActiveProcessName`、全局禁用状态和黑名单状态设置勾选项。
@@ -135,6 +139,6 @@ g++ -std=c++17 -Os -s -mwindows -municode -static -static-libgcc -static-libstdc
 
 - Windows 11 x64
 - MinGW-W64 GCC 16.2.0 (UCRT, POSIX, SEH)
-- 生成文件：376,320 字节（367.5 KB / 376.32 KB 十进制）
+- 可执行文件的实际字节数由构建脚本输出。
 - 仅依赖 Windows 系统 DLL（USER32、GDI32、SHELL32、ADVAPI32、COMCTL32、IMM32、KERNEL32 及系统 UCRT API Set）；无 libgcc / libstdc++ / winpthread 导入。
 - 私有工作集：空闲约 0.12 MB，设置窗口打开约 0.73 MB；私有提交约 1.65–1.94 MB。

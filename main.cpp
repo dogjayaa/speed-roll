@@ -1,5 +1,5 @@
 // speed roll - lightweight native Win32 mouse-wheel enhancer.
-// C++17, no third-party runtime, single source file.
+// C++17, no third-party runtime.
 #define WINVER 0x0601
 #define _WIN32_WINNT 0x0601
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +20,7 @@
 #include <psapi.h>
 
 #include "resource.h"
+#include "wheel_motion.h"
 
 #include <algorithm>
 #include <atomic>
@@ -45,53 +46,12 @@ constexpr UINT kInjectMessage = WM_APP + 2;
 constexpr UINT kToastTimerId = 1;
 constexpr UINT_PTR kToastLifetimeMs = 1000;
 constexpr UINT kHomeEndCooldownMs = 250;
-constexpr int kWheelDelta = 120;
 constexpr double kDefaultFastThreshold = 100.0;
 constexpr int kDefaultMinFastTicks = 3;
 constexpr double kDefaultMaxMultiplier = 8.0;
 constexpr double kDefaultCurvePower = 1.8;
 constexpr double kDefaultHorizontalMultiplier = 1.0;
 
-// Settings-window geometry in 96-DPI logical pixels.
-constexpr int kSettingsWidth = 940;
-constexpr int kSettingsHeight = 680;
-constexpr int kSidebarWidth = 210;
-constexpr int kPageHeaderHeight = 76;
-constexpr int kContentLeft = 234;
-constexpr int kContentRight = 916;
-constexpr int kSummaryTop = 92;
-constexpr int kSummaryHeight = 80;
-constexpr int kSummaryTileWidth = 220;
-constexpr int kSummaryGap = 11;
-constexpr int kActionTop = 186;
-constexpr int kActionHeight = 64;
-constexpr int kLowerTop = 264;
-constexpr int kLowerHeight = 320;
-constexpr int kLeftCardLeft = 234;
-constexpr int kLeftCardRight = 640;
-constexpr int kLeftCardTop = 264;
-constexpr int kLeftCardBottom = 584;
-constexpr int kRightCardLeft = 652;
-constexpr int kRightCardRight = 916;
-constexpr int kBehaviorTop = 264;
-constexpr int kBehaviorBottom = 386;
-constexpr int kBlacklistCardTop = 398;
-constexpr int kBlacklistCardBottom = 584;
-constexpr int kFooterBorderY = 594;
-constexpr int kButtonY = 606;
-constexpr int kButtonHeight = 42;
-constexpr int kFieldX1 = 252;
-constexpr int kFieldX2 = 443;
-constexpr int kFieldWidth = 179;
-constexpr int kFieldY1 = 312;
-constexpr int kFieldY2 = 380;
-constexpr int kFieldY3 = 448;
-constexpr int kFieldEditOffset = 22;
-constexpr int kFieldEditHeight = 30;
-constexpr int kBlacklistEditX = 668;
-constexpr int kBlacklistEditY = 448;
-constexpr int kBlacklistEditWidth = 232;
-constexpr int kBlacklistEditHeight = 120;
 constexpr wchar_t kIniSection[] = L"speed roll";
 constexpr wchar_t kRunKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"speed roll";
@@ -127,7 +87,13 @@ enum SettingsId : int {
     IDC_BTN_SAVE,
     IDC_BTN_RESET,
     IDC_BTN_CLOSE,
+    IDC_PAGE_TUNE, IDC_PAGE_GENERAL,
+    IDC_PROFILE_SOFT, IDC_PROFILE_DEFAULT, IDC_PROFILE_FAST,
+    IDC_MODE, IDC_STEP_FIRST = 2100,
 };
+int g_settingsPage = 0;
+void SelectSettingsPage(int page);
+constexpr int kSettingsWidth = 816, kSettingsHeight = 512;
 
 struct Config {
     double fastThreshold = kDefaultFastThreshold;
@@ -203,11 +169,17 @@ constexpr size_t kInjectQueueSize = 1024;
 struct InjectEntry {
     InjectAction action;
     LONG_PTR data;
+    std::uint64_t generation;
+    HWND target;
+    bool protectZoom;
 };
 InjectEntry g_injectQueue[kInjectQueueSize]{};
 std::atomic<size_t> g_injectHead{0};
 std::atomic<size_t> g_injectTail{0};
 HANDLE g_injectEvent = nullptr;
+HANDLE g_injectThread = nullptr;
+std::atomic<bool> g_stopInjection{false};
+std::atomic<std::uint64_t> g_wheelGeneration{0};
 
 // Side-button state. XBUTTON1 = back, XBUTTON2 = forward.
 bool g_x1Down = false;
@@ -219,10 +191,11 @@ DWORD g_lastHomeEndTick = 0;
 
 // Wheel acceleration state.
 LARGE_INTEGER g_qpcFrequency{};
-double g_lastWheelMs = 0.0;
-int g_lastWheelDirection = 0;
-double g_wheelRemainder = 0.0;
-int g_fastStreak = 0;
+wheel::Vertical g_vertical;
+wheel::Distance g_horizontal;
+int g_horizontalDirection = 0;
+
+void ResetWheelAcceleration();
 
 int Scale(int value) {
     return MulDiv(value, g_dpi, 96);
@@ -412,18 +385,15 @@ bool IsShellOrSelf(const std::wstring& name) {
 // Refreshes both the blacklist-facing foreground process and the tray-facing
 // display name. Runs only on foreground changes, never on the wheel path.
 void UpdateForegroundCache(HWND window) {
-    if (!window) {
-        return;
-    }
-    g_currentForegroundWindow = GetAncestor(window, GA_ROOT);
-    if (!g_currentForegroundWindow) {
-        g_currentForegroundWindow = window;
-    }
+    HWND root = window ? GetAncestor(window, GA_ROOT) : nullptr;
+    if (!root) root = window;
+    if (root != g_currentForegroundWindow) ResetWheelAcceleration();
+    g_currentForegroundWindow = root;
     std::wstring foreground = GetWindowProcessName(window);
+    g_currentForegroundProc = foreground;
     if (foreground.empty()) {
         return;
     }
-    g_currentForegroundProc = foreground;
     if (!IsShellOrSelf(foreground)) {
         g_lastActiveProcess = foreground;
     }
@@ -437,7 +407,7 @@ void UpdateLastActiveProcess() {
 // hook no longer polls the foreground window or opens processes per event.
 void CALLBACK ForegroundEventProc(HWINEVENTHOOK, DWORD event, HWND window, LONG objectId,
                                   LONG childId, DWORD, DWORD) {
-    if (event == EVENT_SYSTEM_FOREGROUND && window && objectId == OBJID_WINDOW &&
+    if (event == EVENT_SYSTEM_FOREGROUND && objectId == OBJID_WINDOW &&
         childId == CHILDID_SELF) {
         UpdateForegroundCache(window);
     }
@@ -694,11 +664,15 @@ void DumpWheelDiagnostics() {
     }
 }
 
+void CancelQueuedWheel() {
+    g_wheelGeneration.fetch_add(1);
+}
+
 void ResetWheelAcceleration() {
-    g_wheelRemainder = 0.0;
-    g_lastWheelDirection = 0;
-    g_lastWheelMs = 0.0;
-    g_fastStreak = 0;
+    g_vertical = {};
+    g_horizontal = {};
+    g_horizontalDirection = 0;
+    CancelQueuedWheel();
 }
 
 // Modern native injection: SendInput reaches the input stack without the
@@ -727,7 +701,7 @@ void SendWheelNotch(int direction, bool horizontal) {
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
-    input.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(direction * kWheelDelta));
+    input.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(direction * wheel::deltaPerNotch));
     input.mi.dwExtraInfo = kInjectedTag;
     SendInput(1, &input, sizeof(input));
 }
@@ -796,12 +770,17 @@ void ReplayXButton(WORD button) {
     SendMouseInput(MOUSEEVENTF_XUP, button);
 }
 
-void FlushPendingNotches(int& pendingNotches, bool horizontal) {
-    const int direction = pendingNotches > 0 ? 1 : -1;
-    while (pendingNotches != 0) {
-        SendWheelNotch(direction, horizontal);
-        pendingNotches -= direction;
-    }
+bool ZoomModifierDown() {
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000);
+}
+
+std::uint64_t MonotonicMs() {
+    return static_cast<std::uint64_t>(NowMilliseconds());
+}
+
+bool CanDeliverWheel(const InjectEntry& batch) {
+    return batch.generation == g_wheelGeneration.load() && batch.target &&
+           batch.target == GetForegroundWindow() && !(batch.protectZoom && ZoomModifierDown());
 }
 
 DWORD WINAPI InjectionThreadProc(void*) {
@@ -811,10 +790,10 @@ DWORD WINAPI InjectionThreadProc(void*) {
     // target pumps each as its own WM_MOUSEWHEEL (see kNotchSpacingMs). Pending
     // work is capped so a sustained spin can never build an unbounded backlog.
     int pendingNotches = 0;  // signed: positive = up / right, negative = down / left
-    bool pendingHorizontal = false;
-    DWORD nextNotchTick = 0;
+    InjectEntry batch{};
+    std::uint64_t nextNotchTick = 0;
 
-    for (;;) {
+    while (!g_stopInjection.load()) {
         for (;;) {
             const size_t tail = g_injectTail.load(std::memory_order_relaxed);
             if (tail == g_injectHead.load(std::memory_order_acquire)) {
@@ -825,20 +804,21 @@ DWORD WINAPI InjectionThreadProc(void*) {
             switch (entry.action) {
                 case INJECT_WHEEL:
                 case INJECT_HWHEEL: {
-                    const bool horizontal = entry.action == INJECT_HWHEEL;
                     const int notches = static_cast<int>(entry.data);
-                    if (notches == 0) {
+                    if (!notches || entry.generation != g_wheelGeneration.load()) {
                         break;
                     }
                     const bool sameStream =
-                        pendingNotches != 0 && pendingHorizontal == horizontal &&
+                        pendingNotches != 0 && batch.generation == entry.generation &&
+                        batch.action == entry.action && batch.target == entry.target &&
                         (pendingNotches > 0) == (notches > 0);
-                    if (pendingNotches != 0 && !sameStream) {
-                        // A direction or axis flip is rare and immediately
-                        // visible; deliver the old notches without further delay.
-                        FlushPendingNotches(pendingNotches, pendingHorizontal);
+                    if (!sameStream) {
+                        pendingNotches = 0;
+                        // Vertical input already delivered the native event. Space
+                        // the first extra notch away from it as well.
+                        nextNotchTick = MonotonicMs() + (entry.action == INJECT_WHEEL ? kNotchSpacingMs : 0);
                     }
-                    pendingHorizontal = horizontal;
+                    batch = entry;
                     pendingNotches += notches;
                     if (pendingNotches > kMaxPendingNotches) {
                         pendingNotches = kMaxPendingNotches;
@@ -857,43 +837,36 @@ DWORD WINAPI InjectionThreadProc(void*) {
         }
 
         DWORD timeout = INFINITE;
-        if (pendingNotches != 0) {
-            const DWORD now = GetTickCount();
-            const LONG remaining = static_cast<LONG>(nextNotchTick - now);
-            timeout = remaining > 0 ? static_cast<DWORD>(remaining) : 0;
-        }
-        WaitForSingleObject(g_injectEvent, timeout);
-
-        if (pendingNotches != 0) {
-            const DWORD now = GetTickCount();
-            if (static_cast<LONG>(now - nextNotchTick) >= 0) {
-                SendWheelNotch(pendingNotches > 0 ? 1 : -1, pendingHorizontal);
+        if (pendingNotches && !CanDeliverWheel(batch)) pendingNotches = 0;
+        if (pendingNotches) {
+            timeout = wheel::waitMs(MonotonicMs(), nextNotchTick);
+            if (!timeout) {
+                SendWheelNotch(pendingNotches > 0 ? 1 : -1, batch.action == INJECT_HWHEEL);
                 pendingNotches += pendingNotches > 0 ? -1 : 1;
-                nextNotchTick = now + kNotchSpacingMs;
+                nextNotchTick = MonotonicMs() + kNotchSpacingMs;
+                timeout = pendingNotches ? kNotchSpacingMs : INFINITE;
             }
         }
+        WaitForSingleObject(g_injectEvent, timeout);
     }
+    return 0;
 }
 
 // Never call SendInput directly from the hook thread: the injected event
 // re-enters the same hook chain and can stall input for the low-level hook
 // timeout. Enqueue instead; the dedicated thread performs the injection.
-void QueueInjection(InjectAction action, LONG_PTR data = 0) {
-    if (!g_injectEvent) {
-        if (g_mainWindow) {
-            PostMessageW(g_mainWindow, kInjectMessage, static_cast<WPARAM>(action),
-                         static_cast<LPARAM>(data));
-        }
-        return;
-    }
+bool QueueInjection(InjectAction action, LONG_PTR data = 0) {
+    if (!g_injectThread) return false;
     const size_t head = g_injectHead.load(std::memory_order_relaxed);
     const size_t next = (head + 1) % kInjectQueueSize;
     if (next == g_injectTail.load(std::memory_order_acquire)) {
-        return;  // Queue full: drop rather than block the hook callback.
+        return false;
     }
-    g_injectQueue[head] = InjectEntry{action, data};
+    g_injectQueue[head] = {action, data, g_wheelGeneration.load(), g_currentForegroundWindow,
+                           g_config.preventZoomOverrun};
     g_injectHead.store(next, std::memory_order_release);
     SetEvent(g_injectEvent);
+    return true;
 }
 
 void EnsureToastWindow();
@@ -943,17 +916,21 @@ bool HandleWheel(const MSLLHOOKSTRUCT& info) {
         return true;
     }
 
+    if (g_config.preventZoomOverrun && ZoomModifierDown()) {
+        if (g_x1Down) g_x1UsedAsModifier = true;
+        ResetWheelAcceleration();
+        return false;
+    }
+
     // Back button held alone: wheel becomes horizontal scrolling.
     if (g_x1Down && !g_x2Down) {
         g_x1UsedAsModifier = true;
-        int horizontalNotches = static_cast<int>(
-            std::lround(-static_cast<double>(direction) * g_config.horizontalMultiplier));
-        if (horizontalNotches == 0) {
-            horizontalNotches = -direction;
+        if (direction != g_horizontalDirection) {
+            ResetWheelAcceleration();
+            g_horizontalDirection = direction;
         }
-        QueueInjection(INJECT_HWHEEL, horizontalNotches);
-        ResetWheelAcceleration();
-        return true;
+        const int notches = g_horizontal.take(-rawDelta * g_config.horizontalMultiplier);
+        return !notches || QueueInjection(INJECT_HWHEEL, notches);
     }
 
     // Both buttons held: this is the mode-switch chord; do not scroll.
@@ -967,66 +944,16 @@ bool HandleWheel(const MSLLHOOKSTRUCT& info) {
         return false;
     }
 
-    const double nowMs = NowMilliseconds();
-    const double deltaMs = g_lastWheelMs > 0.0 ? nowMs - g_lastWheelMs : 1.0e9;
-    const bool reversed =
-        g_lastWheelDirection != 0 && direction != g_lastWheelDirection;
-    const bool slow = deltaMs >= g_config.fastThreshold;
-
-    g_lastWheelDirection = direction;
-    g_lastWheelMs = nowMs;
-
-    // A pause, a slow tick, or a reversal ends the fast streak. The native
-    // event is passed through untouched so Win11 keeps its smooth wheel path.
-    if (slow || reversed) {
-        g_fastStreak = 0;
-        g_wheelRemainder = 0.0;
-        return false;
-    }
-
-    if (g_config.preventZoomOverrun &&
-        ((GetKeyState(VK_CONTROL) & 0x8000) != 0 || (GetKeyState(VK_MENU) & 0x8000) != 0)) {
-        g_fastStreak = 0;
-        g_wheelRemainder = 0.0;
-        return false;
-    }
-
-    ++g_fastStreak;
-    if (g_fastStreak > 1000000) {
-        g_fastStreak = 1000000;
-    }
-
-    double multiplier = 1.0;
-    if (g_fastStreak >= g_config.minFastTicks) {
-        double ratio = (g_config.fastThreshold - deltaMs) / g_config.fastThreshold;
-        ratio = Clamp(ratio, 0.0, 1.0);
-        multiplier = 1.0 + (g_config.maxMultiplier - 1.0) *
-                                std::pow(ratio, g_config.curvePower);
-    } else {
-        // Keep the first MinFastTicks ticks at exactly one native notch.
-        g_wheelRemainder = 0.0;
-    }
-
-    const double totalClicks = multiplier + g_wheelRemainder;
-    const double wholeClicks = std::floor(totalClicks);
-    g_wheelRemainder = totalClicks - wholeClicks;
-
-    if (wholeClicks >= 2.0) {
-        int clicks = static_cast<int>(wholeClicks);
-        if (clicks > 1000) {
-            clicks = 1000;
-        }
-        QueueInjection(INJECT_WHEEL, direction * clicks);
-        // Swallow the native notch, the injected notches replace it.
-        return true;
-    }
-
-    // A single notch needs no rewrite: hand the original hardware event back so
-    // Windows 11's smooth scrolling pipeline is never interrupted.
+    const auto result = g_vertical.advance(rawDelta, NowMilliseconds(), g_config.fastThreshold,
+                                           g_config.minFastTicks, g_config.maxMultiplier,
+                                           g_config.curvePower);
+    if (result.newStream) CancelQueuedWheel();
+    if (result.notches) QueueInjection(INJECT_WHEEL, result.notches);
     return false;
 }
 
 bool HandleXButtonDown(bool forwardButton) {
+    if (!(forwardButton ? g_x2Down : g_x1Down)) ResetWheelAcceleration();
     if (forwardButton) {
         if (!g_x2Down) {
             g_x2UsedAsModifier = false;
@@ -1059,10 +986,13 @@ bool HandleXButtonUp(bool forwardButton) {
         g_x2Down = false;
     } else {
         g_x1Down = false;
+        g_horizontal = {};
+        g_horizontalDirection = 0;
     }
 
     if (!used) {
-        QueueInjection(forwardButton ? INJECT_XBUTTON2 : INJECT_XBUTTON1);
+        const auto action = forwardButton ? INJECT_XBUTTON2 : INJECT_XBUTTON1;
+        if (!QueueInjection(action)) PostMessageW(g_mainWindow, kInjectMessage, action, 0);
     }
 
     if (!g_x1Down && !g_x2Down) {
@@ -1292,13 +1222,20 @@ void ConfigureProcessScheduling() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 }
 
-void CreateFonts() {
+void CreateFonts(int requestedDpi = 0) {
     HDC screen = GetDC(nullptr);
     g_dpi = GetDeviceCaps(screen, LOGPIXELSY);
     ReleaseDC(nullptr, screen);
     if (g_dpi <= 0) {
         g_dpi = 96;
     }
+    RECT work{};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+        const int fit = std::min((work.right - work.left - 20) * 96 / kSettingsWidth,
+                                 (work.bottom - work.top - 60) * 96 / kSettingsHeight);
+        if (fit > 0) g_dpi = std::min(g_dpi, fit);
+    }
+    if (requestedDpi > 0) g_dpi = requestedDpi;
 
     const wchar_t* family = L"Microsoft YaHei UI";
     g_uiFont = CreateFontW(-MulDiv(10, g_dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -1485,6 +1422,12 @@ void ShowToast(const std::wstring& text) {
 }
 
 void UpdateTrayTooltip() {
+    if (g_settingsWindow) {
+        if (HWND mode=GetDlgItem(g_settingsWindow,IDC_MODE)) {
+            EnableWindow(mode,!g_config.globalDisabled);
+            InvalidateRect(mode,nullptr,FALSE);
+        }
+    }
     std::wstring tip = L"speed roll | ";
     if (g_config.globalDisabled) {
         tip += L"已全局禁用";
@@ -1537,7 +1480,8 @@ void ShowSettingsWindow() {
         return;
     }
     g_focusedEditId = 0;
-    RefreshSettingsControls();
+    if (!IsWindowVisible(g_settingsWindow)) RefreshSettingsControls();
+    SelectSettingsPage(g_settingsPage);
     ShowWindow(g_settingsWindow, SW_SHOWNORMAL);
     InvalidateRect(g_settingsWindow, nullptr, TRUE);
     SetForegroundWindow(g_settingsWindow);
@@ -1586,6 +1530,7 @@ void SaveSettingsFromUI() {
                           L"%ls 必须是 %.1f 到 %.1f 之间的数字。", field.name,
                           field.minimum, field.maximum);
             MessageBoxW(g_settingsWindow, message, L"参数错误", MB_OK | MB_ICONWARNING);
+            SelectSettingsPage(0);
             SetFocus(GetDlgItem(g_settingsWindow, field.id));
             return;
         }
@@ -1596,6 +1541,7 @@ void SaveSettingsFromUI() {
         MessageBoxW(g_settingsWindow,
                     L"MinFastTicks 必须是 1 到 24 之间的整数。",
                     L"参数错误", MB_OK | MB_ICONWARNING);
+        SelectSettingsPage(0);
         SetFocus(GetDlgItem(g_settingsWindow, IDC_EDIT_MIN_TICKS));
         return;
     }
@@ -1698,548 +1644,6 @@ void AddTooltip(HWND parent, HWND control, const wchar_t* text) {
 
 }
 
-void CreateField(HWND parent, const wchar_t* label, const wchar_t* value,
-                 int x, int y, int width, int controlId,
-                 const wchar_t* tooltipText) {
-    HWND labelWindow = CreateWindowExW(
-        0, L"STATIC", label, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOTIFY,
-        Scale(x), Scale(y), Scale(width), Scale(16), parent, nullptr, g_instance,
-        nullptr);
-    HWND editWindow = CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"EDIT", value,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT,
-        Scale(x), Scale(y + kFieldEditOffset), Scale(width), Scale(kFieldEditHeight),
-        parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(controlId)), g_instance,
-        nullptr);
-    if (labelWindow) {
-        SendMessageW(labelWindow, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-        AddTooltip(parent, labelWindow, tooltipText);
-    }
-    if (editWindow) {
-        SendMessageW(editWindow, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-        SendMessageW(editWindow, EM_SETLIMITTEXT, 32, 0);
-        SendMessageW(editWindow, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                     MAKELPARAM(Scale(6), Scale(6)));
-        AddTooltip(parent, editWindow, tooltipText);
-    }
-}
-
-void FillColorRect(HDC dc, int left, int top, int right, int bottom, COLORREF color) {
-    RECT rect{left, top, right, bottom};
-    HBRUSH brush = CreateSolidBrush(color);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
-}
-
-RECT GetEditFocusRect(int id) {
-    int x = 0;
-    int y = 0;
-    int w = kFieldWidth;
-    int h = kFieldEditHeight;
-    switch (id) {
-        case IDC_EDIT_FAST:
-            x = kFieldX1;
-            y = kFieldY1 + kFieldEditOffset;
-            break;
-        case IDC_EDIT_MIN_TICKS:
-            x = kFieldX2;
-            y = kFieldY1 + kFieldEditOffset;
-            break;
-        case IDC_EDIT_MAX:
-            x = kFieldX1;
-            y = kFieldY2 + kFieldEditOffset;
-            break;
-        case IDC_EDIT_CURVE:
-            x = kFieldX2;
-            y = kFieldY2 + kFieldEditOffset;
-            break;
-        case IDC_EDIT_HORIZONTAL:
-            x = kFieldX1;
-            y = kFieldY3 + kFieldEditOffset;
-            break;
-        case IDC_EDIT_BLACKLIST:
-            x = kBlacklistEditX;
-            y = kBlacklistEditY;
-            w = kBlacklistEditWidth;
-            h = kBlacklistEditHeight;
-            break;
-        default:
-            return RECT{};
-    }
-    return RECT{Scale(x - 1), Scale(y - 1), Scale(x + w + 1), Scale(y + h + 1)};
-}
-
-constexpr COLORREF kCanvas = RGB(248, 250, 252);
-constexpr COLORREF kSidebar = RGB(15, 23, 42);
-constexpr COLORREF kPanel = RGB(255, 255, 255);
-constexpr COLORREF kBorder = RGB(226, 232, 240);
-constexpr COLORREF kPrimary = RGB(29, 78, 216);
-constexpr COLORREF kPrimarySoft = RGB(239, 246, 255);
-constexpr COLORREF kPrimaryBorder = RGB(219, 234, 254);
-constexpr COLORREF kText = RGB(15, 23, 42);
-constexpr COLORREF kBody = RGB(51, 65, 85);
-constexpr COLORREF kMuted = RGB(100, 116, 139);
-constexpr COLORREF kSubtle = RGB(148, 163, 184);
-constexpr COLORREF kSuccess = RGB(34, 197, 94);
-
-void DrawPanel(HDC dc, int left, int top, int right, int bottom, int radius,
-               COLORREF fill, COLORREF border) {
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = border == CLR_INVALID ? nullptr : CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, pen ? pen : GetStockObject(NULL_PEN));
-    RoundRect(dc, left, top, right, bottom, radius, radius);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    if (pen) {
-        DeleteObject(pen);
-    }
-    DeleteObject(brush);
-}
-
-void DrawTextLine(HDC dc, HFONT font, COLORREF color, const std::wstring& text,
-                  const RECT& rect, UINT flags) {
-    RECT target = rect;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, color);
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    DrawTextW(dc, text.c_str(), -1, &target, flags | DT_NOPREFIX);
-    SelectObject(dc, oldFont);
-}
-
-void DrawGlyphIcon(HDC dc, int x, int y, int size, int kind, COLORREF color) {
-    const double s = static_cast<double>(size) / 24.0;
-    auto X = [&](double value) { return x + static_cast<int>(std::lround(value * s)); };
-    auto Y = [&](double value) { return y + static_cast<int>(std::lround(value * s)); };
-
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, Scale(1)), color);
-    HBRUSH brush = CreateSolidBrush(color);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    SetBkMode(dc, TRANSPARENT);
-
-    switch (kind) {
-        case 0: {  // acceleration
-            POINT points[6] = {{X(13), Y(3)},  {X(7), Y(13)},  {X(11), Y(13)},
-                               {X(9), Y(21)},  {X(18), Y(10)}, {X(13), Y(10)}};
-            Polygon(dc, points, 6);
-            break;
-        }
-        case 1: {  // sliders
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            MoveToEx(dc, X(4), Y(6), nullptr);
-            LineTo(dc, X(20), Y(6));
-            MoveToEx(dc, X(4), Y(12), nullptr);
-            LineTo(dc, X(20), Y(12));
-            MoveToEx(dc, X(4), Y(18), nullptr);
-            LineTo(dc, X(20), Y(18));
-            SelectObject(dc, brush);
-            Ellipse(dc, X(7), Y(4), X(12), Y(9));
-            Ellipse(dc, X(13), Y(10), X(18), Y(15));
-            Ellipse(dc, X(9), Y(16), X(14), Y(21));
-            break;
-        }
-        case 2: {  // shield
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            POINT points[6] = {{X(12), Y(3)},  {X(20), Y(6)},  {X(19), Y(14)},
-                               {X(12), Y(21)}, {X(5), Y(14)},  {X(4), Y(6)}};
-            Polygon(dc, points, 6);
-            break;
-        }
-        case 3: {  // list
-            SelectObject(dc, brush);
-            Ellipse(dc, X(4), Y(5), X(7), Y(8));
-            Ellipse(dc, X(4), Y(11), X(7), Y(14));
-            Ellipse(dc, X(4), Y(17), X(7), Y(20));
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            MoveToEx(dc, X(10), Y(6), nullptr);
-            LineTo(dc, X(20), Y(6));
-            MoveToEx(dc, X(10), Y(12), nullptr);
-            LineTo(dc, X(20), Y(12));
-            MoveToEx(dc, X(10), Y(18), nullptr);
-            LineTo(dc, X(20), Y(18));
-            break;
-        }
-        case 4: {  // mode toggle
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            RoundRect(dc, X(3), Y(7), X(21), Y(17), X(10) - X(0), X(10) - X(0));
-            SelectObject(dc, brush);
-            Ellipse(dc, X(14), Y(9), X(19), Y(15));
-            break;
-        }
-        case 5: {  // threshold gauge
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            Arc(dc, X(3), Y(4), X(21), Y(22), X(21), Y(13), X(3), Y(13));
-            MoveToEx(dc, X(12), Y(14), nullptr);
-            LineTo(dc, X(17), Y(8));
-            SelectObject(dc, brush);
-            Ellipse(dc, X(10), Y(12), X(14), Y(16));
-            break;
-        }
-        case 6: {  // max multiplier
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            MoveToEx(dc, X(12), Y(21), nullptr);
-            LineTo(dc, X(12), Y(5));
-            MoveToEx(dc, X(6), Y(11), nullptr);
-            LineTo(dc, X(12), Y(5));
-            LineTo(dc, X(18), Y(11));
-            break;
-        }
-        case 7: {  // mouse wheel
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            RoundRect(dc, X(7), Y(3), X(17), Y(21), X(6), X(6));
-            MoveToEx(dc, X(12), Y(7), nullptr);
-            LineTo(dc, X(12), Y(12));
-            break;
-        }
-        default:
-            break;
-    }
-
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-    DeleteObject(brush);
-}
-
-void DrawIconTile(HDC dc, int x, int y, int size, int kind) {
-    DrawPanel(dc, x, y, x + size, y + size, Scale(7), kPrimarySoft, kPrimaryBorder);
-    DrawGlyphIcon(dc, x + Scale(4), y + Scale(4), size - Scale(8), kind, kPrimary);
-}
-
-void DrawCard(HDC dc, int left, int top, int right, int bottom) {
-    DrawPanel(dc, left, top, right, bottom, Scale(14), kPanel, kBorder);
-}
-
-void DrawSummaryTile(HDC dc, int left, int top, int width, int height, int kind,
-                     const std::wstring& label, const std::wstring& value,
-                     const std::wstring& detail) {
-    DrawPanel(dc, left, top, left + width, top + height, Scale(12), kPanel, kBorder);
-    DrawIconTile(dc, left + Scale(14), top + Scale(14), Scale(30), kind);
-
-    const int textLeft = left + Scale(54);
-    const int textWidth = width - Scale(64);
-    RECT labelRect{textLeft, top + Scale(10), textLeft + textWidth, top + Scale(28)};
-    DrawTextLine(dc, g_hintFont, kMuted, label, labelRect,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    RECT valueRect{textLeft, top + Scale(26), textLeft + textWidth, top + Scale(52)};
-    DrawTextLine(dc, g_metricFont, kind == 4 ? kPrimary : kText, value, valueRect,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    RECT detailRect{textLeft, top + Scale(54), textLeft + textWidth, top + Scale(70)};
-    DrawTextLine(dc, g_tinyFont, kMuted, detail, detailRect,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-}
-
-void DrawAccelerationCurve(HDC dc, int left, int top, int right, int bottom,
-                           double maxMultiplier, double curvePower) {
-    DrawPanel(dc, left, top, right, bottom, Scale(10), kCanvas, kBorder);
-
-    const std::wstring title = L"加速曲线";
-    RECT titleRect{left + Scale(12), top + Scale(5), right - Scale(90), top + Scale(19)};
-    DrawTextLine(dc, g_tinyFont, kMuted, title, titleRect,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-
-    const std::wstring axis = L"1×  →  " + FormatDouble(maxMultiplier) + L"×";
-    RECT axisRect{right - Scale(104), top + Scale(5), right - Scale(12), top + Scale(19)};
-    DrawTextLine(dc, g_tinyFont, kMuted, axis, axisRect,
-                 DT_RIGHT | DT_TOP | DT_SINGLELINE);
-
-    const int chartLeft = left + Scale(12);
-    const int chartTop = top + Scale(22);
-    const int chartRight = right - Scale(12);
-    const int chartBottom = bottom - Scale(8);
-    if (chartRight <= chartLeft || chartBottom <= chartTop) {
-        return;
-    }
-
-    HPEN gridPen = CreatePen(PS_SOLID, 1, kBorder);
-    HGDIOBJ oldPen = SelectObject(dc, gridPen);
-    for (int i = 0; i <= 3; ++i) {
-        const int y = chartTop + (chartBottom - chartTop) * i / 3;
-        MoveToEx(dc, chartLeft, y, nullptr);
-        LineTo(dc, chartRight, y);
-    }
-    for (int i = 0; i <= 4; ++i) {
-        const int x = chartLeft + (chartRight - chartLeft) * i / 4;
-        MoveToEx(dc, x, chartTop, nullptr);
-        LineTo(dc, x, chartBottom);
-    }
-    SelectObject(dc, oldPen);
-    DeleteObject(gridPen);
-
-    const double maximum = std::max(1.0, maxMultiplier);
-    const int steps = 48;
-    std::vector<POINT> points;
-    points.reserve(steps);
-    for (int i = 0; i < steps; ++i) {
-        const double t = static_cast<double>(i) / (steps - 1);
-        const double normalized = std::pow(t, std::max(0.1, curvePower));
-        const int x = chartLeft + static_cast<int>(std::lround(t * (chartRight - chartLeft)));
-        const int y = chartBottom - static_cast<int>(
-            std::lround(normalized * (chartBottom - chartTop)));
-        points.push_back(POINT{x, y});
-    }
-
-    if (maximum > 1.0) {
-        std::vector<POINT> filled;
-        filled.reserve(points.size() + 2);
-        filled.push_back(POINT{chartLeft, chartBottom});
-        filled.insert(filled.end(), points.begin(), points.end());
-        filled.push_back(POINT{chartRight, chartBottom});
-        HBRUSH fillBrush = CreateSolidBrush(RGB(219, 234, 254));
-        HGDIOBJ oldBrush = SelectObject(dc, fillBrush);
-        HGDIOBJ oldFillPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        Polygon(dc, filled.data(), static_cast<int>(filled.size()));
-        SelectObject(dc, oldFillPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(fillBrush);
-    }
-
-    HPEN curvePen = CreatePen(PS_SOLID, std::max(1, Scale(2)), kPrimary);
-    oldPen = SelectObject(dc, curvePen);
-    Polyline(dc, points.data(), static_cast<int>(points.size()));
-    SelectObject(dc, oldPen);
-    DeleteObject(curvePen);
-
-    HBRUSH dotBrush = CreateSolidBrush(kPrimary);
-    HGDIOBJ oldBrush = SelectObject(dc, dotBrush);
-    HGDIOBJ oldDotPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    const POINT& end = points.back();
-    Ellipse(dc, end.x - Scale(2), end.y - Scale(2), end.x + Scale(2), end.y + Scale(2));
-    SelectObject(dc, oldDotPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(dotBrush);
-}
-
-void DrawSidebar(HDC dc, const RECT& client) {
-    const int width = Scale(kSidebarWidth);
-    FillColorRect(dc, 0, 0, width, client.bottom, kSidebar);
-    FillColorRect(dc, width - 1, 0, width, client.bottom, RGB(30, 41, 59));
-
-    DrawIconEx(dc, Scale(24), Scale(22), g_appIcon, Scale(40), Scale(40), 0, nullptr,
-               DI_NORMAL);
-
-    RECT brandRect{Scale(74), Scale(14), Scale(196), Scale(42)};
-    DrawTextLine(dc, g_headerFont, RGB(255, 255, 255), L"speed roll", brandRect,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT taglineRect{Scale(74), Scale(42), Scale(196), Scale(58)};
-    DrawTextLine(dc, g_tinyFont, kSubtle, L"滚轮增强", taglineRect,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    FillColorRect(dc, Scale(20), Scale(88), Scale(190), Scale(89), RGB(30, 41, 59));
-
-    DrawPanel(dc, Scale(20), Scale(104), Scale(190), Scale(196), Scale(12),
-              RGB(17, 28, 51), RGB(30, 41, 59));
-    RECT modeLabel{Scale(34), Scale(112), Scale(176), Scale(128)};
-    DrawTextLine(dc, g_tinyFont, kSubtle, L"当前模式", modeLabel,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    RECT modeValue{Scale(34), Scale(128), Scale(176), Scale(162)};
-    DrawTextLine(dc, g_titleFont, RGB(255, 255, 255),
-                 g_hyperMode ? L"极速" : L"普通", modeValue,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    HBRUSH statusBrush = CreateSolidBrush(kSuccess);
-    HGDIOBJ oldBrush = SelectObject(dc, statusBrush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, Scale(164), Scale(116), Scale(172), Scale(124));
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(statusBrush);
-    RECT modeHint{Scale(34), Scale(166), Scale(176), Scale(182)};
-    DrawTextLine(dc, g_tinyFont, kSubtle, L"前进 + 后退 切换", modeHint,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-
-    RECT tipsTitle{Scale(20), Scale(218), Scale(190), Scale(236)};
-    DrawTextLine(dc, g_uiFont, RGB(226, 232, 240), L"快速提示", tipsTitle,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    const wchar_t* tips[] = {L"Ctrl / Alt 强制 1x", L"侧键可随时切换模式",
-                             L"黑名单按进程生效"};
-    int tipY = 244;
-    for (const wchar_t* tip : tips) {
-        HBRUSH tipBrush = CreateSolidBrush(RGB(96, 165, 250));
-        HGDIOBJ tipOldBrush = SelectObject(dc, tipBrush);
-        HGDIOBJ tipOldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, Scale(20), Scale(tipY + 4), Scale(24), Scale(tipY + 8));
-        SelectObject(dc, tipOldPen);
-        SelectObject(dc, tipOldBrush);
-        DeleteObject(tipBrush);
-        RECT tipRect{Scale(32), Scale(tipY), Scale(190), Scale(tipY + 16)};
-        DrawTextLine(dc, g_tinyFont, kSubtle, tip, tipRect,
-                     DT_LEFT | DT_TOP | DT_SINGLELINE);
-        tipY += 26;
-    }
-
-    FillColorRect(dc, Scale(20), Scale(330), Scale(190), Scale(331), RGB(30, 41, 59));
-    RECT configLabel{Scale(20), Scale(346), Scale(190), Scale(360)};
-    DrawTextLine(dc, g_tinyFont, kSubtle, L"配置文件", configLabel,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    RECT configValue{Scale(20), Scale(360), Scale(190), Scale(376)};
-    DrawTextLine(dc, g_tinyFont, RGB(203, 213, 225), L"config.ini", configValue,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-
-    HPEN wheelPen = CreatePen(PS_SOLID, 1, RGB(30, 41, 59));
-    HGDIOBJ wheelOldPen = SelectObject(dc, wheelPen);
-    HGDIOBJ wheelOldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Ellipse(dc, Scale(40), Scale(400), Scale(160), Scale(520));
-    RoundRect(dc, Scale(92), Scale(432), Scale(108), Scale(488), Scale(8), Scale(8));
-    SelectObject(dc, wheelOldBrush);
-    SelectObject(dc, wheelOldPen);
-    DeleteObject(wheelPen);
-
-    FillColorRect(dc, Scale(20), Scale(600), Scale(190), Scale(601), RGB(30, 41, 59));
-    HBRUSH runBrush = CreateSolidBrush(kSuccess);
-    HGDIOBJ runOldBrush = SelectObject(dc, runBrush);
-    HGDIOBJ runOldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, Scale(24), Scale(622), Scale(32), Scale(630));
-    SelectObject(dc, runOldPen);
-    SelectObject(dc, runOldBrush);
-    DeleteObject(runBrush);
-    RECT runningRect{Scale(38), Scale(616), Scale(180), Scale(634)};
-    DrawTextLine(dc, g_tinyFont, kSubtle, L"运行中", runningRect,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT versionRect{Scale(24), Scale(646), Scale(180), Scale(664)};
-    DrawTextLine(dc, g_tinyFont, kSubtle, L"v1.0.4 · Win32", versionRect,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-}
-
-void DrawPageHeader(HDC dc, const RECT& client) {
-    FillColorRect(dc, Scale(kSidebarWidth), 0, client.right, Scale(kPageHeaderHeight),
-                  kCanvas);
-    FillColorRect(dc, Scale(kSidebarWidth), Scale(kPageHeaderHeight - 1), client.right,
-                  Scale(kPageHeaderHeight), kBorder);
-
-    RECT titleRect{Scale(234), Scale(8), Scale(720), Scale(42)};
-    DrawTextLine(dc, g_titleFont, kText, L"偏好设置", titleRect,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT subtitleRect{Scale(236), Scale(43), Scale(720), Scale(64)};
-    DrawTextLine(dc, g_hintFont, kMuted, L"调整滚轮加速、侧键行为与例外程序",
-                 subtitleRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    DrawPanel(dc, Scale(760), Scale(24), Scale(916), Scale(52), Scale(14), kPanel,
-              kBorder);
-    HBRUSH dotBrush = CreateSolidBrush(kSuccess);
-    HGDIOBJ oldBrush = SelectObject(dc, dotBrush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, Scale(772), Scale(35), Scale(780), Scale(43));
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(dotBrush);
-    RECT statusRect{Scale(786), Scale(28), Scale(906), Scale(48)};
-    DrawTextLine(dc, g_hintFont, kBody, L"配置已加载", statusRect,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-}
-
-void DrawActionStrip(HDC dc) {
-    DrawPanel(dc, Scale(234), Scale(186), Scale(916), Scale(250), Scale(12), kPanel,
-              kBorder);
-    DrawPanel(dc, Scale(690), Scale(186), Scale(916), Scale(250), Scale(12), kPrimary,
-              kPrimary);
-    FillColorRect(dc, Scale(470), Scale(198), Scale(471), Scale(238), kBorder);
-
-    const struct {
-        int x;
-        const wchar_t* title;
-        const wchar_t* detail;
-    } items[] = {
-        {252, L"前进键 + 滚轮", L"到顶 / 到底"},
-        {480, L"后退键 + 滚轮", L"左右横向滚动"},
-    };
-    for (const auto& item : items) {
-        RECT titleRect{Scale(item.x), Scale(196), Scale(item.x + 206), Scale(216)};
-        DrawTextLine(dc, g_uiFont, kText, item.title, titleRect,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT detailRect{Scale(item.x), Scale(216), Scale(item.x + 206), Scale(234)};
-        DrawTextLine(dc, g_tinyFont, kMuted, item.detail, detailRect,
-                     DT_LEFT | DT_TOP | DT_SINGLELINE);
-    }
-
-    RECT highlightTitle{Scale(706), Scale(196), Scale(898), Scale(216)};
-    DrawTextLine(dc, g_uiFont, RGB(255, 255, 255), L"前进 + 后退键", highlightTitle,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT highlightDetail{Scale(706), Scale(216), Scale(898), Scale(234)};
-    DrawTextLine(dc, g_tinyFont, RGB(219, 234, 254), L"切换极速 / 普通模式",
-                 highlightDetail, DT_LEFT | DT_TOP | DT_SINGLELINE);
-}
-
-void PaintSettingsBackground(HDC dc, const RECT& client) {
-    FillColorRect(dc, client.left, client.top, client.right, client.bottom, kCanvas);
-    DrawSidebar(dc, client);
-    DrawPageHeader(dc, client);
-
-    const std::wstring modeValue = g_hyperMode ? L"极速" : L"普通";
-    const std::wstring thresholdValue = FormatDouble(g_config.fastThreshold) + L" ms";
-    const std::wstring maxValue = FormatDouble(g_config.maxMultiplier) + L"×";
-    const int tileTop = Scale(kSummaryTop);
-    const int tileWidth = Scale(kSummaryTileWidth);
-    const int tileHeight = Scale(kSummaryHeight);
-    const int gap = Scale(kSummaryGap);
-    const int tile1 = Scale(kContentLeft);
-    const int tile2 = tile1 + tileWidth + gap;
-    const int tile3 = tile2 + tileWidth + gap;
-    DrawSummaryTile(dc, tile1, tileTop, tileWidth, tileHeight, 4, L"当前模式", modeValue,
-                    L"侧键可切换");
-    DrawSummaryTile(dc, tile2, tileTop, tileWidth, tileHeight, 5, L"快滚阈值",
-                    thresholdValue, L"FastThreshold");
-    DrawSummaryTile(dc, tile3, tileTop, tileWidth, tileHeight, 6, L"最大倍率", maxValue,
-                    L"MaxMultiplier");
-
-    DrawActionStrip(dc);
-
-    DrawCard(dc, Scale(234), Scale(kLeftCardTop), Scale(640), Scale(kLeftCardBottom));
-    DrawCard(dc, Scale(652), Scale(kBehaviorTop), Scale(916), Scale(kBehaviorBottom));
-    DrawCard(dc, Scale(652), Scale(kBlacklistCardTop), Scale(916),
-             Scale(kBlacklistCardBottom));
-
-    DrawIconTile(dc, Scale(250), Scale(276), Scale(24), 1);
-    RECT accelTitle{Scale(282), Scale(270), Scale(620), Scale(294)};
-    DrawTextLine(dc, g_headerFont, kText, L"滚轮加速", accelTitle,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT accelSubtitle{Scale(282), Scale(294), Scale(620), Scale(308)};
-    DrawTextLine(dc, g_tinyFont, kMuted, L"调整触发阈值、倍率与曲线", accelSubtitle,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-    RECT accelCount{Scale(540), Scale(278), Scale(622), Scale(294)};
-    DrawTextLine(dc, g_tinyFont, kMuted, L"5 项参数", accelCount,
-                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-    DrawIconTile(dc, Scale(668), Scale(276), Scale(24), 2);
-    RECT behaviorTitle{Scale(700), Scale(270), Scale(904), Scale(294)};
-    DrawTextLine(dc, g_headerFont, kText, L"行为与兼容", behaviorTitle,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT behaviorSubtitle{Scale(700), Scale(294), Scale(904), Scale(308)};
-    DrawTextLine(dc, g_tinyFont, kMuted, L"防误触与启动选项", behaviorSubtitle,
-                 DT_LEFT | DT_TOP | DT_SINGLELINE);
-
-    DrawIconTile(dc, Scale(668), Scale(410), Scale(24), 3);
-    RECT blacklistTitle{Scale(700), Scale(404), Scale(904), Scale(428)};
-    DrawTextLine(dc, g_headerFont, kText, L"进程黑名单", blacklistTitle,
-                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    DrawAccelerationCurve(dc, Scale(252), Scale(512), Scale(622), Scale(568),
-                          g_config.maxMultiplier, g_config.curvePower);
-
-    FillColorRect(dc, Scale(kSidebarWidth), Scale(kFooterBorderY), client.right,
-                  Scale(kFooterBorderY + 1), kBorder);
-    RECT footerHint{Scale(608), Scale(616), Scale(820), Scale(638)};
-    DrawTextLine(dc, g_tinyFont, kMuted, L"保存后立即生效 · 写入 config.ini",
-                 footerHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    if (g_focusedEditId != 0) {
-        RECT focus = GetEditFocusRect(g_focusedEditId);
-        if (focus.right > focus.left) {
-            HPEN focusPen = CreatePen(PS_SOLID, 1, kPrimary);
-            HGDIOBJ focusOldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            HGDIOBJ focusOldPen = SelectObject(dc, focusPen);
-            RoundRect(dc, focus.left, focus.top, focus.right, focus.bottom, Scale(3),
-                      Scale(3));
-            SelectObject(dc, focusOldPen);
-            SelectObject(dc, focusOldBrush);
-            DeleteObject(focusPen);
-            FillColorRect(dc, focus.left - Scale(4), focus.top + Scale(2),
-                          focus.left - Scale(1), focus.bottom - Scale(2), kPrimary);
-        }
-    }
-}
-
-
 LRESULT CALLBACK BlacklistTabSubclass(HWND window, UINT message, WPARAM wParam,
                                       LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
     if (message == WM_GETDLGCODE) {
@@ -2292,212 +1696,15 @@ LRESULT CALLBACK FlatButtonSubclass(HWND window, UINT message, WPARAM wParam, LP
     return DefSubclassProc(window, message, wParam, lParam);
 }
 
-void DrawOwnerButton(const DRAWITEMSTRUCT* item) {
-    if (!item || item->CtlType != ODT_BUTTON) {
-        return;
-    }
-    const int id = static_cast<int>(item->CtlID);
-    const bool hot = GetWindowLongPtrW(item->hwndItem, GWLP_USERDATA) != 0;
-    const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-    const bool focused = (item->itemState & ODS_FOCUS) != 0;
-
-    COLORREF fill = RGB(241, 245, 249);
-    COLORREF border = RGB(226, 232, 240);
-    COLORREF text = RGB(51, 65, 85);
-    if (id == IDC_BTN_SAVE) {
-        fill = pressed ? RGB(30, 64, 175) : (hot ? RGB(37, 99, 235) : RGB(29, 78, 216));
-        border = fill;
-        text = RGB(255, 255, 255);
-    } else if (id == IDC_BTN_CLOSE) {
-        fill = pressed ? RGB(241, 245, 249) : (hot ? RGB(248, 250, 252) : RGB(255, 255, 255));
-        border = RGB(226, 232, 240);
-        text = RGB(71, 85, 105);
-    } else if (hot) {
-        fill = pressed ? RGB(203, 213, 225) : RGB(226, 232, 240);
-    } else if (pressed) {
-        fill = RGB(203, 213, 225);
-    }
-
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, border);
-    HGDIOBJ oldBrush = SelectObject(item->hDC, brush);
-    HGDIOBJ oldPen = SelectObject(item->hDC, pen);
-    RoundRect(item->hDC, item->rcItem.left, item->rcItem.top, item->rcItem.right,
-              item->rcItem.bottom, Scale(10), Scale(10));
-    SelectObject(item->hDC, oldPen);
-    SelectObject(item->hDC, oldBrush);
-    DeleteObject(pen);
-    DeleteObject(brush);
-
-    wchar_t label[64]{};
-    GetWindowTextW(item->hwndItem, label, _countof(label));
-    SetBkMode(item->hDC, TRANSPARENT);
-    SetTextColor(item->hDC, text);
-    HGDIOBJ oldFont = SelectObject(item->hDC, g_uiFont);
-    RECT textRect = item->rcItem;
-    DrawTextW(item->hDC, label, -1, &textRect,
-              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(item->hDC, oldFont);
-
-    if (focused) {
-        RECT focusRect = item->rcItem;
-        InflateRect(&focusRect, -Scale(3), -Scale(3));
-        HPEN focusPen = CreatePen(
-            PS_SOLID, std::max(1, Scale(2)),
-            id == IDC_BTN_SAVE ? RGB(255, 255, 255) : RGB(29, 78, 216));
-        HGDIOBJ focusOldBrush = SelectObject(item->hDC, GetStockObject(NULL_BRUSH));
-        HGDIOBJ focusOldPen = SelectObject(item->hDC, focusPen);
-        RoundRect(item->hDC, focusRect.left, focusRect.top, focusRect.right,
-                  focusRect.bottom, Scale(8), Scale(8));
-        SelectObject(item->hDC, focusOldPen);
-        SelectObject(item->hDC, focusOldBrush);
-        DeleteObject(focusPen);
-    }
-}
-
-void ApplyNativeWindowChrome(HWND window) {
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-    if (!dwm) {
-        return;
-    }
-    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    DwmSetWindowAttributeFn setAttribute = nullptr;
-    FARPROC proc = GetProcAddress(dwm, "DwmSetWindowAttribute");
-    static_assert(sizeof(setAttribute) == sizeof(proc), "function pointer size mismatch");
-    std::memcpy(&setAttribute, &proc, sizeof(setAttribute));
-    if (setAttribute) {
-        BOOL dark = TRUE;
-        setAttribute(window, 20, &dark, sizeof(dark));
-        const COLORREF caption = RGB(15, 23, 42);
-        setAttribute(window, 35, &caption, sizeof(caption));
-        const COLORREF text = RGB(255, 255, 255);
-        setAttribute(window, 36, &text, sizeof(text));
-        const COLORREF border = RGB(15, 23, 42);
-        setAttribute(window, 34, &border, sizeof(border));
-    }
-    FreeLibrary(dwm);
-}
-
-void CreateSettingsWindow() {
-    const int clientWidth = Scale(kSettingsWidth);
-    const int clientHeight = Scale(kSettingsHeight);
-    RECT rect{0, 0, clientWidth, clientHeight};
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    const DWORD exStyle = WS_EX_APPWINDOW;
-    AdjustWindowRectEx(&rect, style, FALSE, exStyle);
-
-    RECT workArea{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    const int windowWidth = rect.right - rect.left;
-    const int windowHeight = rect.bottom - rect.top;
-    const int x = workArea.left + ((workArea.right - workArea.left) - windowWidth) / 2;
-    const int y = workArea.top + ((workArea.bottom - workArea.top) - windowHeight) / 2;
-
-    g_settingsWindow = CreateWindowExW(
-        exStyle, kSettingsClass, L"speed roll 参数设置", style, x, y, windowWidth, windowHeight,
-        nullptr, nullptr, g_instance, nullptr);
-    if (!g_settingsWindow) {
-        return;
-    }
-    ApplyNativeWindowChrome(g_settingsWindow);
-    CreateSettingsTooltip(g_settingsWindow);
-
-    CreateField(g_settingsWindow, L"快滚阈值 (ms)", L"100",
-                kFieldX1, kFieldY1, kFieldWidth, IDC_EDIT_FAST,
-                L"FastThreshold：单格滚轮事件的最大间隔（毫秒）。小于该值才计入快滚；"
-                L"默认 100。实际快滚不触发加速时可适当调大。");
-    CreateField(g_settingsWindow, L"触发格数", L"3",
-                kFieldX2, kFieldY1, kFieldWidth, IDC_EDIT_MIN_TICKS,
-                L"MinFastTicks：极速模式下触发加速所需的连续同向快滚格数。默认 3；"
-                L"数值越大越不容易误触。");
-    CreateField(g_settingsWindow, L"最大倍率 (倍)", L"8",
-                kFieldX1, kFieldY2, kFieldWidth, IDC_EDIT_MAX,
-                L"MaxMultiplier：快速滚动时允许的最大倍率。8 表示最多一次滚动 8 格；"
-                L"默认 8。");
-    CreateField(g_settingsWindow, L"曲线指数", L"1.8",
-                kFieldX2, kFieldY2, kFieldWidth, IDC_EDIT_CURVE,
-                L"CurvePower：加速曲线指数。数值越大，只有越快的滚动才接近最大倍率；"
-                L"默认 1.8。");
-    CreateField(g_settingsWindow, L"横向倍率 (倍)", L"1",
-                kFieldX1, kFieldY3, kFieldWidth, IDC_EDIT_HORIZONTAL,
-                L"HorizontalMultiplier：按住后退键滚动时的横向滚动倍率。"
-                L"1 表示与原生横向滚动一致。");
-
-    HWND horizontalHint = CreateWindowExW(
-        0, L"STATIC", L"按住后退键滚动时\r\n按此倍率横向滚动",
-        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOTIFY, Scale(444), Scale(450),
-        Scale(174), Scale(44), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(3010)), g_instance, nullptr);
-    SendMessageW(horizontalHint, WM_SETFONT, reinterpret_cast<WPARAM>(g_hintFont), TRUE);
-
-    HWND zoomCheck = CreateWindowExW(
-        0, L"BUTTON", L"防缩放失控 (Ctrl/Alt 1x)",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, Scale(668), Scale(310),
-        Scale(232), Scale(24), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_ZOOM)), g_instance, nullptr);
-    SendMessageW(zoomCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-    AddTooltip(g_settingsWindow, zoomCheck,
-               L"勾选后，按住 Ctrl 或 Alt 滚动会跳过倍速并强制 1x，"
-               L"避免文档和表格缩放失控。");
-
-    HWND autoStartCheck = CreateWindowExW(
-        0, L"BUTTON", L"开机自动静默启动",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, Scale(668), Scale(340),
-        Scale(232), Scale(24), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_AUTOSTART)), g_instance, nullptr);
-    SendMessageW(autoStartCheck, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-    AddTooltip(g_settingsWindow, autoStartCheck,
-               L"勾选并保存后，把当前 exe 写入当前用户的开机启动项，"
-               L"实现登录后静默启动。");
-
-    HWND blacklistHint = CreateWindowExW(
-        0, L"STATIC", L"每行一个进程名，不含 .exe",
-        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOTIFY, Scale(668), Scale(430),
-        Scale(232), Scale(14), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(3011)), g_instance, nullptr);
-    SendMessageW(blacklistHint, WM_SETFONT, reinterpret_cast<WPARAM>(g_tinyFont), TRUE);
-
-    HWND blacklistEdit = CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL |
-            ES_WANTRETURN | ES_LEFT,
-        Scale(kBlacklistEditX), Scale(kBlacklistEditY), Scale(kBlacklistEditWidth),
-        Scale(kBlacklistEditHeight), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_BLACKLIST)), g_instance, nullptr);
-    SendMessageW(blacklistEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-    SendMessageW(blacklistEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELPARAM(Scale(6), Scale(6)));
-    SetWindowSubclass(blacklistEdit, BlacklistTabSubclass, 1, 0);
-    AddTooltip(g_settingsWindow, blacklistEdit,
-               L"每行填写一个进程名（不含 .exe）。列出的程序内滚轮加速和"
-               L"侧键+滚轮功能不生效，普通滚轮保持原生。");
-
-    HWND saveButton = CreateWindowExW(
-        0, L"BUTTON", L"保存并立即生效",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, Scale(234), Scale(kButtonY),
-        Scale(190), Scale(kButtonHeight), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SAVE)), g_instance, nullptr);
-    SetWindowSubclass(saveButton, FlatButtonSubclass, 1, 0);
-
-    HWND resetButton = CreateWindowExW(
-        0, L"BUTTON", L"恢复默认值",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, Scale(438), Scale(kButtonY),
-        Scale(150), Scale(kButtonHeight), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_RESET)), g_instance, nullptr);
-    SetWindowSubclass(resetButton, FlatButtonSubclass, 1, 0);
-
-    HWND closeButton = CreateWindowExW(
-        0, L"BUTTON", L"关闭",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, Scale(832), Scale(kButtonY),
-        Scale(84), Scale(kButtonHeight), g_settingsWindow,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CLOSE)), g_instance, nullptr);
-    SetWindowSubclass(closeButton, FlatButtonSubclass, 1, 0);
-
-    RefreshSettingsControls();
-}
+#include "settings_ui.inc"
 
 LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+        case WM_PRINTCLIENT: {
+            RECT r{}; GetClientRect(window,&r);
+            PaintSettingsBackground(reinterpret_cast<HDC>(wParam),r);
+            return 0;
+        }
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
@@ -2542,6 +1749,12 @@ LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message, WPARAM wParam, LP
             ShowWindow(window, SW_HIDE);
             return 0;
         case WM_COMMAND:
+            if (HIWORD(wParam) == BN_CLICKED && SettingsButton(LOWORD(wParam))) return 0;
+            if (HIWORD(wParam) == EN_CHANGE || HIWORD(wParam) == BN_CLICKED) {
+                InvalidateRect(window, nullptr, FALSE);
+                for (int id = IDC_PROFILE_SOFT; id <= IDC_PROFILE_FAST; ++id)
+                    if (HWND profile = GetDlgItem(window,id)) InvalidateRect(profile,nullptr,FALSE);
+            }
             if (HIWORD(wParam) == EN_SETFOCUS) {
                 g_focusedEditId = LOWORD(wParam);
                 InvalidateRect(window, nullptr, TRUE);
@@ -2678,6 +1891,15 @@ void CleanupAndQuit() {
         UnhookWindowsHookEx(g_mouseHook);
         g_mouseHook = nullptr;
     }
+    if (g_injectThread) {
+        g_stopInjection.store(true);
+        SetEvent(g_injectEvent);
+        WaitForSingleObject(g_injectThread, INFINITE);
+        CloseHandle(g_injectThread);
+        CloseHandle(g_injectEvent);
+        g_injectThread = nullptr;
+        g_injectEvent = nullptr;
+    }
     RemoveTrayIcon();
     if (g_settingsWindow) {
         DestroyWindow(g_settingsWindow);
@@ -2712,13 +1934,6 @@ LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM
         }
         case kInjectMessage:
             switch (static_cast<InjectAction>(wParam)) {
-                case INJECT_WHEEL:
-                case INJECT_HWHEEL: {
-                    // Fallback used only before the injection thread exists.
-                    int pending = static_cast<int>(lParam);
-                    FlushPendingNotches(pending, wParam == INJECT_HWHEEL);
-                    break;
-                }
                 case INJECT_XBUTTON1:
                     ReplayXButton(XBUTTON1);
                     break;
@@ -2849,13 +2064,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     g_injectEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (g_injectEvent) {
-        HANDLE injectThread =
-            CreateThread(nullptr, 0, InjectionThreadProc, nullptr, 0, nullptr);
-        if (injectThread) {
-            CloseHandle(injectThread);
-        }
+        g_injectThread = CreateThread(nullptr, 0, InjectionThreadProc, nullptr, 0, nullptr);
     }
 
+    if (!g_injectThread) {
+        MessageBoxW(nullptr, L"无法启动滚轮投递线程。", L"speed roll", MB_OK | MB_ICONERROR);
+        if (g_injectEvent) CloseHandle(g_injectEvent);
+        DestroyWindow(g_mainWindow);
+        return 1;
+    }
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, instance, 0);
     if (!g_mouseHook) {
         MessageBoxW(nullptr, L"无法安装全局鼠标钩子。", L"speed roll",
@@ -2884,14 +2101,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 HWND focus = GetFocus();
                 HWND blacklist = GetDlgItem(g_settingsWindow, IDC_EDIT_BLACKLIST);
                 if (focus != blacklist) {
-                    if (focus == GetDlgItem(g_settingsWindow, IDC_BTN_RESET)) {
-                        RestoreDefaultSettingsControls();
-                    } else if (focus == GetDlgItem(g_settingsWindow, IDC_BTN_CLOSE)) {
-                        PopSettingsTooltip();
-                        ShowWindow(g_settingsWindow, SW_HIDE);
-                    } else {
-                        SaveSettingsFromUI();
-                    }
+                    wchar_t cls[16]{};
+                    GetClassNameW(focus, cls, _countof(cls));
+                    if (_wcsicmp(cls, L"BUTTON") == 0) SendMessageW(focus, BM_CLICK, 0, 0);
+                    else SaveSettingsFromUI();
                     continue;
                 }
             }

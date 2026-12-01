@@ -1,7 +1,8 @@
 param(
     [string]$Compiler = "",
     [string]$Strip = "",
-    [string]$RuntimeDir = ""
+    [string]$RuntimeDir = "",
+    [string]$OutputName = "speed roll.exe"
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,7 +10,6 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $RuntimeDir) {
     $RuntimeDir = Join-Path (Split-Path -Parent $root) "speed-roll-runtime"
 }
-$outputName = "speed roll.exe"
 if (-not $Compiler) {
     $compilerCommand = Get-Command g++ -ErrorAction SilentlyContinue
     if ($compilerCommand) {
@@ -32,9 +32,15 @@ if (Test-Path -LiteralPath $resourceScript) {
         throw "windres.exe not found next to $Compiler. MinGW-w64 is required to embed speed-roll.rc."
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $resourceObject) | Out-Null
-    & $windres "--codepage=65001" "-O" "coff" "-I" $root "-i" $resourceScript "-o" $resourceObject
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    # windres launches a preprocessor that can corrupt non-ASCII absolute paths.
+    Push-Location $root
+    try {
+        & $windres "--codepage=65001" "-O" "coff" "-I" "." "-i" "speed-roll.rc" "-o" "build/speed-roll.res"
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+    } finally {
+        Pop-Location
     }
 }
 
@@ -71,7 +77,7 @@ $compileArgs = @(
     "-lcomctl32"
 )
 if (Test-Path -LiteralPath $resourceObject) {
-    $compileArgs += $resourceObject
+    $compileArgs += "build/speed-roll.res"
 }
 
 Push-Location $root
